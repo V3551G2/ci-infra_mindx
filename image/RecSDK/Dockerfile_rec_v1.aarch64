@@ -122,10 +122,11 @@ RUN ARCH=$(uname -m) && \
 # 8.配置python源
 RUN mkdir -p ~/.pip && touch ~/.pip/pip.conf && \
     echo "[global]" > ~/.pip/pip.conf && \
-    echo "trusted-host=mirrors.aliyun.com download.pytorch.org download-r2.pytorch.org" >> ~/.pip/pip.conf && \
-    echo "index-url=https://mirrors.aliyun.com/pypi/simple/" >> ~/.pip/pip.conf && \
+    echo "trusted-host=repo.huaweicloud.com download.pytorch.org download-r2.pytorch.org" >> ~/.pip/pip.conf && \
+    echo "index-url=https://repo.huaweicloud.com/repository/pypi/simple/" >> ~/.pip/pip.conf && \
     echo "extra-index-url=https://download.pytorch.org/whl/cpu" >> ~/.pip/pip.conf && \
-    echo "timeout=200" >> ~/.pip/pip.conf
+    echo "timeout=600" >> ~/.pip/pip.conf && \
+    echo "retries=10" >> ~/.pip/pip.conf
 
 # 9.安装系统级 pip(固定25.0.1) 与 wheel（供 torchrec 编译使用）
 RUN pip3 install --quiet pip==25.0.1 wheel "setuptools<70.0.0"
