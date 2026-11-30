@@ -164,7 +164,7 @@ RUN ARCH=$(uname -m) && \
     /opt/buildtools/torch_v1_pt2.6.0/bin/pip install --quiet torch==2.6.0+cpu --index-url https://download.pytorch.org/whl/cpu && \
     /opt/buildtools/torch_v1_pt2.6.0/bin/pip install --quiet torch-npu==2.6.0 && \
     /opt/buildtools/torch_v1_pt2.6.0/bin/pip install --quiet fbgemm_gpu==1.1.0+cpu --index-url https://download.pytorch.org/whl/cpu && \
-    /opt/buildtools/torch_v1_pt2.6.0/bin/pip install --quiet --no-build-isolation /tmp/torch_rec_v1*.tar.gz && \
+    # 26.2.0 的 torch_rec_v1 wrapper 仅支持 pt2.7/pt2.10（setup.py 对 2.6.0 直接 sys.exit），v1 门禁的 2.6.0 步骤只用 hybrid_torchrec，故此 venv 不装 wrapper
     /opt/buildtools/torch_v1_pt2.6.0/bin/pip install --quiet /tmp/fbgemm_ascend-1.1.0*.whl && \
     # === 3. 创建 torch_v1_pt2.7.1 (PyTorch 2.7.1 + torchrec 1.2.0 + fbgemm_ascend 1.2.0 + rec_cust_ops 2.7.1) ===
     python3 -m venv /opt/buildtools/torch_v1_pt2.7.1 && \
