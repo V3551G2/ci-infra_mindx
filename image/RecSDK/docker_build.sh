@@ -13,6 +13,10 @@ case "$tag" in
     ARCH=aarch64
     supplement=_rec_v1
     ;;
+  recsdk-rec-v2-x86_64)
+    ARCH=x86_64
+    supplement=_rec_v2
+    ;;
   *)
     echo "Unknown tag: ${tag}"
     exit 1

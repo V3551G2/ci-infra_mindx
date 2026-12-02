@@ -1,0 +1,162 @@
+# RecSDK torch_rec_v2 门禁任务镜像 (Build_torchrec_v2)
+# 目标架构: x86_64   目标芯片: a5(950)，可通过 --build-arg CORE_TYPE=a2/a3/a5 指定，默认 a5
+# 基础 OS: Ubuntu 22.04
+#
+# 来源与裁剪说明:
+#   基准文件: RecSDK develop: docker/Dockerfile.26.2.0-cann9.2.1-ubuntu22.04-py3.11-pt
+#   依据 .gitcode/workflows/.build_torchrec_v2.yml + scripts/build_torchrec_v2_compile.sh,
+#   以及 training/torch_rec_v2/dynamic_emb/{CMakeLists.txt,setup.py,scripts/build.sh} 识别真实依赖后裁剪:
+#     1) 门禁只编译 training/torch_rec_v2/dynamic_emb（并跑 clangtidy），且 workflow 未激活任何 venv，
+#        编译使用"系统级" python3.11：
+#          - CommonTorchOpConfig.cmake 用 `python3 -c "import site;print(site.getsitepackages()[0])"`
+#            定位 site-packages/torch、site-packages/torch_npu 的头文件与库；
+#          - 编译脚本用 `python3 -c "import pybind11;print(pybind11.get_cmake_dir())"`。
+#        => 因此系统 python3.11 必须可直接 import torch / torch_npu / pybind11。
+#     2) 不再保留 /opt/buildtools 下 torch_v1_*/torch_v2_* 各 venv（门禁不使用），改为系统级安装，显著瘦身。
+#     3) 预置 clangtidy 门禁所需的 clang-tidy 二进制；pre-commit 由门禁脚本运行期自行 pip 安装。
+#     4) 不安装 CANN ops 算子运行包（编译门禁只需 toolkit 自带的 AscendC 编译器，约省 4~5G）。
+#     5) 裁剪 gcc/cmake/python 安装目录内的文档/测试/缓存；精简 apt 冗余包（去掉 openssh/vim/lcov 等）。
+FROM ubuntu:22.04
+WORKDIR /tmp
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# 0. 先装 ca-certificates，再替换为华为云 apt 源
+RUN apt-get update -qq && \
+    apt-get install -y -qq ca-certificates && \
+    update-ca-certificates && \
+    sed -i 's/archive.ubuntu.com/repo.huaweicloud.com/g' /etc/apt/sources.list && \
+    sed -i 's/security.ubuntu.com/repo.huaweicloud.com/g' /etc/apt/sources.list && \
+    rm -rf /var/lib/apt/lists/*
+
+# 1. 安装系统依赖
+# 说明: clang-tidy 提供 clangtidy 门禁所需的 clang-tidy 二进制（pre-commit 的 clang-tidy hook 使用 system 语言）。
+#       去掉编译门禁不需要的 openssh-server/client、vim、lcov、libhdf5-dev、libopenmpi-dev、ninja-build 等。
+RUN apt-get update -qq && \
+    apt-get -y -qq install libc6-dev build-essential net-tools make wget zlib1g-dev bzip2 libbz2-dev libssl-dev \
+    libncurses5-dev libncursesw5-dev libsqlite3-dev libreadline-dev tk-dev libgdbm-dev libpcap-dev liblzma-dev \
+    libffi-dev patch pciutils dos2unix g++ automake libtool autoconf m4 perl git e2fsprogs unzip \
+    clang-tidy && \
+    apt-get clean && \
+    rm -rf /var/cache/apt/ /var/lib/apt/lists/*
+
+# 2. 编译安装 GCC 11.2.0（下载→编译→安装→清理在同一层）
+# 流程：下载GCC源码 → 下载4个依赖库(gmp/mpfr/mpc/isl) → configure → make → 安装 → 设为系统默认编译器 → 清理
+RUN wget -q https://mirrors.huaweicloud.com/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz && \
+    tar -zxf gcc-11.2.0.tar.gz && \
+    cd gcc-11.2.0 && \
+    wget -q https://mirrors.huaweicloud.com/gnu/gmp/gmp-6.1.0.tar.bz2 && \
+    wget -q https://mirrors.huaweicloud.com/gnu/mpfr/mpfr-3.1.6.tar.bz2 && \
+    wget -q https://mirrors.huaweicloud.com/gnu/mpc/mpc-1.0.3.tar.gz && \
+    wget -q https://gcc.gnu.org/pub/gcc/infrastructure/isl-0.18.tar.bz2 && \
+    # 修复download_prerequisites脚本中tar解压的owner问题（Docker内root用户需要--no-same-owner）
+    sed -i "246s/tar -xf \"\${ar}\"/tar --no-same-owner -xf \"\${ar}\"/" contrib/download_prerequisites && \
+    ./contrib/download_prerequisites && \
+    ./configure --enable-languages=c,c++ --disable-multilib --with-system-zlib --disable-bootstrap --prefix=/usr/local/gcc11.2.0 > /dev/null && \
+    make -j $(nproc) && make install && \
+    rm -rf /tmp/gcc-11.2.0* && \
+    # 将新编译的 GCC 设为系统默认编译器
+    update-alternatives --install /usr/bin/gcc gcc /usr/local/gcc11.2.0/bin/gcc 100 && \
+    update-alternatives --install /usr/bin/g++ g++ /usr/local/gcc11.2.0/bin/g++ 100 && \
+    update-alternatives --install /usr/bin/gcov gcov /usr/local/gcc11.2.0/bin/gcov 100 && \
+    update-alternatives --set gcc /usr/local/gcc11.2.0/bin/gcc && \
+    update-alternatives --set g++ /usr/local/gcc11.2.0/bin/g++ && \
+    update-alternatives --set gcov /usr/local/gcc11.2.0/bin/gcov && \
+    ldconfig && \
+    # 裁剪gcc安装目录：保留 bin/lib64/include/libexec(cc1plus等编译必需)，仅删文档与插件
+    rm -rf /usr/local/gcc11.2.0/share/doc /usr/local/gcc11.2.0/share/man /usr/local/gcc11.2.0/share/info && \
+    rm -rf /usr/local/gcc11.2.0/libexec/gcc/*/*/install-tools /usr/local/gcc11.2.0/libexec/gcc/*/*/plugin
+
+# 3. 安装 cmake-3.22.6（下载→编译→安装→清理在同一层）
+RUN wget -q https://cmake.org/files/v3.22/cmake-3.22.6.tar.gz && \
+    . /etc/profile && gcc -v && tar -zxf /tmp/cmake-3.22.6.tar.gz && \
+    cd cmake-3.22.6 && \
+    ./bootstrap > /dev/null && make -j $(nproc) && make install && \
+    rm -rf /tmp/cmake-3.22.6* && \
+    # 裁剪cmake的文档/man/aclocal/emacs（安装于 /usr/local/share 下，仅cmake使用）
+    rm -rf /usr/local/share/doc /usr/local/share/man /usr/local/share/aclocal /usr/local/share/emacs
+
+# 4. 安装 python3.11.0（下载→编译→安装→清理在同一层）
+RUN wget -q https://mirrors.huaweicloud.com/python/3.11.0/Python-3.11.0.tar.xz && \
+    . /etc/profile && gcc -v && tar -xf /tmp/Python-3.11.0.tar.xz && \
+    cd Python-3.11.0 && \
+    mkdir -p build && cd build && \
+    ../configure --enable-shared --prefix=/usr/local/python3.11.0 > /dev/null && \
+    make -j $(nproc) && make install && \
+    rm -rf /tmp/Python-3.11.0* && \
+    # 裁剪python标准库：删测试套件/IDLE演示等（保留 ensurepip，venv 创建依赖它）
+    rm -rf /usr/local/python3.11.0/lib/python3.11/test /usr/local/python3.11.0/lib/python3.11/idlelib /usr/local/python3.11.0/lib/python3.11/turtledemo && \
+    find /usr/local/python3.11.0 -type d -name '__pycache__' -prune -exec rm -rf {} + && \
+    ldconfig
+
+ENV PATH=/usr/local/python3.11.0/bin:$PATH \
+    LD_LIBRARY_PATH=/usr/local/python3.11.0/lib:$LD_LIBRARY_PATH
+
+# 兜底：写入 /etc/profile.d，确保 SSH 登录 shell 等场景下 PATH/LD_LIBRARY_PATH 不丢失
+RUN echo 'export PATH=/usr/local/python3.11.0/bin:$PATH' > /etc/profile.d/python311.sh && \
+    echo 'export LD_LIBRARY_PATH=/usr/local/python3.11.0/lib:$LD_LIBRARY_PATH' >> /etc/profile.d/python311.sh
+
+# 不覆盖 /usr/bin/python3：apt 等系统工具依赖系统 python3（覆盖会导致包管理器失效）
+# python3.11.0 已通过上方 ENV PATH 前置，交互式 python3/pip3 仍解析到 3.11.0；此处仅补齐系统不存在的简写命令
+RUN ln -sf /usr/local/python3.11.0/bin/python3 /usr/bin/python && \
+    ln -sf /usr/local/python3.11.0/bin/pip3 /usr/bin/pip
+
+# 5. 设置驱动路径环境变量
+ARG ASCEND_BASE=/usr/local/Ascend
+ENV LD_LIBRARY_PATH=$ASCEND_BASE/driver/lib64:$ASCEND_BASE/driver/lib64/common:$ASCEND_BASE/driver/lib64/driver:$LD_LIBRARY_PATH
+
+# 6. 定义目标核心类型 (a2/a3/a5)，构建时通过 --build-arg CORE_TYPE=a5 指定
+ARG CORE_TYPE=a5
+ENV CORE_TYPE=${CORE_TYPE}
+
+# 7. 下载并安装 CANN toolkit（同一层完成下载→安装→清理）
+# 已裁剪：不安装 Ascend-cann-*-ops 算子运行包（可省约 4~5G）。
+# 依据：Build_torchrec_v2 编译门禁只做 AscendC 算子与 C++ 扩展的"编译"，不运行 NPU 算子，
+#       编译所需编译器/头文件(ascendc_kernel_cmake、tikcpp、libtiling_api 等)均在 toolkit 内。
+#       workflow 中的 `. /usr/local/Ascend/ascend-toolkit/set_env.sh` 也由 toolkit 提供。
+#       如需 NPU 算子运行环境，请另行安装匹配的 ops 包（a5→Ascend-cann-950-ops）。
+# 兼容：仓库内 build_torchrec_v2_compile.sh 目前硬编码 -DASCEND_CANN_PACKAGE_PATH=/usr/local/Ascend/cann-9.0.T501，
+#       此处把该路径软链到实际 toolkit 安装目录，保证脚本无需改动即可定位 AscendC 编译器。
+RUN ARCH=$(uname -m) && \
+    TOOLKIT_URL="https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.2.1/Ascend-cann-toolkit_9.2.1_linux-${ARCH}.run" && \
+    wget -q "$TOOLKIT_URL" && \
+    chmod +x Ascend-cann-toolkit_*.run && \
+    bash Ascend-cann-toolkit_9.2.1*.run --quiet --install && \
+    rm -f Ascend-cann-*.run && \
+    CANN_REAL_DIR="$(readlink -f /usr/local/Ascend/ascend-toolkit/latest 2>/dev/null || echo /usr/local/Ascend/ascend-toolkit)" && \
+    ln -sfn "$CANN_REAL_DIR" /usr/local/Ascend/cann-9.0.T501
+
+# 8. 配置 python 源（华为云镜像 + PyTorch CPU 源）
+RUN mkdir -p ~/.pip && touch ~/.pip/pip.conf && \
+    echo "[global]" > ~/.pip/pip.conf && \
+    echo "trusted-host=repo.huaweicloud.com download.pytorch.org download-r2.pytorch.org" >> ~/.pip/pip.conf && \
+    echo "index-url=https://repo.huaweicloud.com/repository/pypi/simple/" >> ~/.pip/pip.conf && \
+    echo "extra-index-url=https://download.pytorch.org/whl/cpu" >> ~/.pip/pip.conf && \
+    echo "timeout=600" >> ~/.pip/pip.conf && \
+    echo "retries=10" >> ~/.pip/pip.conf
+
+# 9. 安装系统级 pip(固定25.0.1) 与 wheel
+RUN pip3 install --quiet pip==25.0.1 wheel "setuptools<70.0.0"
+
+# 10. 系统 python3.11 安装门禁编译依赖（同一层，避免中间层占用空间）
+# 与 torch_rec_v2 版本配套：torchrec 1.2.0 / fbgemm-ascend 1.2.0 对应 PyTorch 2.7.1 + torch-npu 2.7.1.post4。
+# 门禁仅编译（不跑 NPU），故不安装 fbgemm_ascend / rec_cust_ops / torchrec 等运行期算子包。
+RUN pip3 install --quiet pybind11 && \
+    pip3 install --quiet torch==2.7.1+cpu --index-url https://download.pytorch.org/whl/cpu && \
+    pip3 install --quiet torch-npu==2.7.1.post4 && \
+    rm -rf /root/.cache/pip && \
+    # 删除 torch 自带测试包与各包 __pycache__（编译不需要）
+    find /usr/local/python3.11.0 -type d -path '*/site-packages/torch/test' -prune -exec rm -rf {} + && \
+    find /usr/local/python3.11.0 -type d -name '__pycache__' -prune -exec rm -rf {} +
+
+WORKDIR /home
+
+# 设置脚本所需变量值
+ENV ASCEND_SOFTWARE_NAME="RecSDK"
+ENV ASCEND_SOFTWARE_VERSION="26.2.0"
+
+COPY scripts/banner.sh /usr/local/bin/banner.sh
+RUN chmod +x /usr/local/bin/banner.sh
+
+ENTRYPOINT ["/usr/local/bin/banner.sh"]
+CMD ["/bin/bash"]
