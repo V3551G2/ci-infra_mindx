@@ -224,7 +224,7 @@ RUN ARCH=$(uname -m) && \
         /opt/buildtools/tf1_env/bin/pip install --quiet tensorflow-1.15.0-cp37-cp37m-manylinux2014_aarch64.whl && \
         /opt/buildtools/tf1_env/bin/pip install --quiet npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl; \
     fi && \
-    /opt/buildtools/tf1_env/bin/pip install --quiet tf_slim mpi4py && \
+    /opt/buildtools/tf1_env/bin/pip install --quiet tf_slim mpi4py cffi && \
     HOROVOD_WITH_MPI=1 HOROVOD_WITH_TENSORFLOW=1 /opt/buildtools/tf1_env/bin/pip install --quiet horovod==0.22.1 --no-cache-dir && \
     # === 3. 创建 tf2_env (TF 2.6 + npu_device) ===
     python3.7 -m venv /opt/buildtools/tf2_env && \
@@ -237,7 +237,7 @@ RUN ARCH=$(uname -m) && \
         /opt/buildtools/tf2_env/bin/pip install --quiet tensorflow-2.6.5-cp37-cp37m-manylinux2014_aarch64.whl && \
         /opt/buildtools/tf2_env/bin/pip install --quiet npu_device-2.6.5-py3-none-manylinux2014_aarch64.whl; \
     fi && \
-    /opt/buildtools/tf2_env/bin/pip install --quiet tf_slim mpi4py && \
+    /opt/buildtools/tf2_env/bin/pip install --quiet tf_slim mpi4py cffi && \
     HOROVOD_WITH_MPI=1 HOROVOD_WITH_TENSORFLOW=1 /opt/buildtools/tf2_env/bin/pip install --quiet horovod==0.22.1 --no-cache-dir && \
     # === 4. 系统pip安装npu包（供 tf_plugin CMake 及非venv环境使用）===
     pip3.7 install --quiet -U pip && \
