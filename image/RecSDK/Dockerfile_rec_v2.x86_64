@@ -14,7 +14,8 @@
 #        => 因此系统 python3.11 必须可直接 import torch / torch_npu / pybind11。
 #     2) 不再保留 /opt/buildtools 下 torch_v1_*/torch_v2_* 各 venv（门禁不使用），改为系统级安装，显著瘦身。
 #     3) 预置 clangtidy 门禁所需的 clang-tidy 二进制；pre-commit 由门禁脚本运行期自行 pip 安装。
-#     4) 不安装 CANN ops 算子运行包（编译门禁只需 toolkit 自带的 AscendC 编译器，约省 4~5G）。
+#     4) 必须安装 CANN ops 算子包（按 CORE_TYPE 选择）：编译用到的 aclnnop/aclnn_*.h
+#        由 ops 包提供（toolkit 不含），缺失会 fatal error，故不可裁剪（早期误裁已由 run #19 证伪）。
 #     5) 裁剪 gcc/cmake/python 安装目录内的文档/测试/缓存；精简 apt 冗余包（去掉 openssh/vim/lcov 等）。
 FROM ubuntu:22.04
 WORKDIR /tmp
@@ -125,19 +126,30 @@ ENV LD_LIBRARY_PATH=$ASCEND_BASE/driver/lib64:$ASCEND_BASE/driver/lib64/common:$
 ARG CORE_TYPE=a5
 ENV CORE_TYPE=${CORE_TYPE}
 
-# 7. 下载并安装 CANN toolkit（同一层完成下载→安装→清理）
-# 已裁剪：不安装 Ascend-cann-*-ops 算子运行包（可省约 4~5G）。
-# 依据：Build_torchrec_v2 编译门禁只做 AscendC 算子与 C++ 扩展的"编译"，不运行 NPU 算子，
-#       编译所需编译器/头文件(ascendc_kernel_cmake、tikcpp、libtiling_api 等)均在 toolkit 内。
-#       workflow 中的 `. /usr/local/Ascend/ascend-toolkit/set_env.sh` 也由 toolkit 提供。
-#       如需 NPU 算子运行环境，请另行安装匹配的 ops 包（a5→Ascend-cann-950-ops）。
+# 7. 下载并安装 CANN toolkit + ops（同一层完成下载→安装→清理，按 CORE_TYPE 只装一套 ops）
+# 流程：下载 toolkit → 按 CORE_TYPE 选择 ops 包 → 安装到默认路径 /usr/local/Ascend → 清理 .run 文件
+# CORE_TYPE 映射：a2→910b-ops, a3→A3-ops, a5→950-ops
+# 必须安装 ops：编译 training/torch_rec_v2/dynamic_emb 时 csrc/hkv_hashtable.h 等会
+#   #include <aclnnop/aclnn_reduce_sum.h>、csrc/dynamic_emb_op.cpp 会 #include "aclnnop/aclnn_unique2.h"，
+#   这些 aclnn 算子头文件由 ops 包提供（toolkit 不含），缺失会直接 fatal error（run #19 实测）。
 # 兼容：仓库内 build_torchrec_v2_compile.sh 目前硬编码 -DASCEND_CANN_PACKAGE_PATH=/usr/local/Ascend/cann-9.0.T501，
-#       此处把该路径软链到实际 toolkit 安装目录，保证脚本无需改动即可定位 AscendC 编译器。
+#       此处把该路径软链到实际 toolkit 安装目录（含安装 ops 后的 opp/aclnnop 头文件），保证脚本无需改动。
 RUN ARCH=$(uname -m) && \
-    TOOLKIT_URL="https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.2.1/Ascend-cann-toolkit_9.2.1_linux-${ARCH}.run" && \
+    TOOLKIT_URL_PREFIX="https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.2.1" && \
+    TOOLKIT_SUFFIX="9.2.1_linux-${ARCH}.run" && \
+    TOOLKIT_URL="${TOOLKIT_URL_PREFIX}/Ascend-cann-toolkit_${TOOLKIT_SUFFIX}" && \
     wget -q "$TOOLKIT_URL" && \
+    case "${CORE_TYPE}" in \
+      a2|A2) OPS_URL="${TOOLKIT_URL_PREFIX}/Ascend-cann-910b-ops_${TOOLKIT_SUFFIX}" ;; \
+      a3|A3) OPS_URL="${TOOLKIT_URL_PREFIX}/Ascend-cann-A3-ops_${TOOLKIT_SUFFIX}" ;; \
+      a5|A5) OPS_URL="${TOOLKIT_URL_PREFIX}/Ascend-cann-950-ops_${TOOLKIT_SUFFIX}" ;; \
+      *) echo "ERROR: Unknown CORE_TYPE=${CORE_TYPE}, must be a2/a3/a5" ; exit 1 ;; \
+    esac && \
+    wget -q "$OPS_URL" && \
     chmod +x Ascend-cann-toolkit_*.run && \
     bash Ascend-cann-toolkit_9.2.1*.run --quiet --install && \
+    chmod +x Ascend-cann-*ops*.run && \
+    bash Ascend-cann-*ops*.run --quiet --install && \
     rm -f Ascend-cann-*.run && \
     CANN_REAL_DIR="$(readlink -f /usr/local/Ascend/ascend-toolkit/latest 2>/dev/null || echo /usr/local/Ascend/ascend-toolkit)" && \
     ln -sfn "$CANN_REAL_DIR" /usr/local/Ascend/cann-9.0.T501
