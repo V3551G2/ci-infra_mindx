@@ -42,6 +42,20 @@ RUN apt-get update -qq && \
     apt-get clean && \
     rm -rf /var/cache/apt/ /var/lib/apt/lists/*
 
+# 1.1 内置 Ascend HDK 驱动的用户态文件（头文件 + lib64），供 training/common 编译/链接使用
+# 说明: training/common/src/core/CMakeLists.txt 会 include ${ASCEND_DRIVER_PATH}/include
+#       （默认 /usr/local/Ascend/driver/include）、链接 ${ASCEND_DRIVER_PATH}/lib64/driver 下的
+#       drvdsmi_host/error_manager 等库，源码中 #include <dsmi_common_interface.h>、<driver/ascend_hal_define.h>。
+#       编译门禁运行的 x86 CPU runner 不挂载宿主机 NPU 驱动，故在镜像内以 --noexec --extract 内置驱动用户态文件
+#       （与 ci-infra 其它 SDK 镜像 Ascend_HDK_25.3.RC1 的做法一致）。
+RUN wget -q --no-check-certificate -O /tmp/hdk.run \
+        "https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/Ascend%20HDK/Ascend%20HDK%2025.3.RC1/Ascend-hdk-310p-npu-driver_25.3.rc1_linux-x86-64.run" && \
+    mkdir -p /usr/local/Ascend && \
+    echo y | bash /tmp/hdk.run --noexec --extract=/usr/local/Ascend/ && \
+    rm -f /tmp/hdk.run && \
+    chmod -R 755 /usr/local/Ascend/driver/lib64 && \
+    ls -l /usr/local/Ascend/driver/include/dsmi_common_interface.h
+
 # 2. 编译安装 GCC 11.2.0（下载→编译→安装→清理在同一层）
 # 流程：下载GCC源码 → 下载4个依赖库(gmp/mpfr/mpc/isl) → configure → make → 安装 → 设为系统默认编译器 → 清理
 RUN wget -q https://mirrors.huaweicloud.com/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz && \
