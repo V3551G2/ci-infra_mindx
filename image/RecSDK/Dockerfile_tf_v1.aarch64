@@ -227,7 +227,9 @@ RUN ARCH=$(uname -m) && \
     # horovod 0.22.1 构建轮子时 setup_requires=完整 require_list(cloudpickle/psutil/pyyaml/cffi);
     # 若未预装, setuptools 会走已废弃的 easy_install/fetch_build_eggs 现场构建, 在 py3.7 下报 SyntaxError.
     # 这里预装全部运行期依赖, 令 fetch_build_eggs 直接命中, 不触发 easy_install.
-    /opt/buildtools/tf1_env/bin/pip install --quiet tf_slim mpi4py cffi cloudpickle psutil pyyaml && \
+    # protobuf: TF1.15 仅要求 >=3.6.1 且无上限, py3.7 下 pip 会装 4.x, 导致 import tensorflow 失败
+    #   (Descriptors cannot be created / upb). 官方 requirements 固定 3.20.3, 这里显式 pin 同一版本.
+    /opt/buildtools/tf1_env/bin/pip install --quiet tf_slim mpi4py cffi cloudpickle psutil pyyaml protobuf==3.20.3 && \
     HOROVOD_WITH_MPI=1 HOROVOD_WITH_TENSORFLOW=1 /opt/buildtools/tf1_env/bin/pip install --quiet horovod==0.22.1 --no-cache-dir && \
     # === 3. 创建 tf2_env (TF 2.6 + npu_device) ===
     python3.7 -m venv /opt/buildtools/tf2_env && \
@@ -240,8 +242,9 @@ RUN ARCH=$(uname -m) && \
         /opt/buildtools/tf2_env/bin/pip install --quiet tensorflow-2.6.5-cp37-cp37m-manylinux2014_aarch64.whl && \
         /opt/buildtools/tf2_env/bin/pip install --quiet npu_device-2.6.5-py3-none-manylinux2014_aarch64.whl; \
     fi && \
-    # 同 tf1_env: 预装 horovod setup_requires 全部依赖, 避免 easy_install 在 py3.7 下构建失败
-    /opt/buildtools/tf2_env/bin/pip install --quiet tf_slim mpi4py cffi cloudpickle psutil pyyaml && \
+    # 同 tf1_env: 预装 horovod setup_requires 全部依赖, 避免 easy_install 在 py3.7 下构建失败.
+    # TF2.6.5 自带 protobuf<3.20 约束, 显式 pin 3.19.6 以保证 import tensorflow 可用且结果可复现.
+    /opt/buildtools/tf2_env/bin/pip install --quiet tf_slim mpi4py cffi cloudpickle psutil pyyaml protobuf==3.19.6 && \
     HOROVOD_WITH_MPI=1 HOROVOD_WITH_TENSORFLOW=1 /opt/buildtools/tf2_env/bin/pip install --quiet horovod==0.22.1 --no-cache-dir && \
     # === 4. 系统pip安装npu包（供 tf_plugin CMake 及非venv环境使用）===
     pip3.7 install --quiet -U pip && \
