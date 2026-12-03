@@ -31,11 +31,13 @@ RUN apt-get update -qq && \
 
 # 1. 安装系统依赖
 # 说明: clang-tidy 提供 clangtidy 门禁所需的 clang-tidy 二进制（pre-commit 的 clang-tidy hook 使用 system 语言）。
-#       去掉编译门禁不需要的 openssh-server/client、vim、lcov、libhdf5-dev、libopenmpi-dev、ninja-build 等。
+#       libopenmpi-dev + openmpi-bin 必装：training/common/src/CMakeLists.txt 有 find_package(MPI REQUIRED)，
+#       且 build.sh 会探测 openmpi 前缀，缺失时会直接 "ERROR: openmpi not found" 导致编译失败。
+#       去掉编译门禁不需要的 openssh-server/client、vim、lcov、ninja-build 等。
 RUN apt-get update -qq && \
     apt-get -y -qq install libc6-dev build-essential net-tools make wget zlib1g-dev bzip2 libbz2-dev libssl-dev \
     libncurses5-dev libncursesw5-dev libsqlite3-dev libreadline-dev tk-dev libgdbm-dev libpcap-dev liblzma-dev \
-    libffi-dev patch pciutils dos2unix g++ automake libtool autoconf m4 perl git e2fsprogs unzip \
+    libffi-dev libopenmpi-dev openmpi-bin libhdf5-dev patch pciutils dos2unix g++ automake libtool autoconf m4 perl git e2fsprogs unzip \
     clang-tidy && \
     apt-get clean && \
     rm -rf /var/cache/apt/ /var/lib/apt/lists/*
