@@ -170,6 +170,23 @@ ARG CORE_TYPE=a2
 # 转成ENV环境变量：所有RUN及子进程(pip→setup.py)均可直接读取，且镜像运行期保留该值
 ENV CORE_TYPE=${CORE_TYPE}
 
+# 6.1 内置 Ascend HDK 驱动用户态文件（头文件 + lib64），供 training/common 编译/链接使用
+# 依据: training/common/src/core/common_func/common_func.cpp:17 #include <dsmi_common_interface.h>，
+#       core/CMakeLists.txt 会 include ${ASCEND_DRIVER_PATH}/include（默认 /usr/local/Ascend/driver/include）
+#       并链接 lib64/driver 下的 drvdsmi_host/error_manager 等库；该头文件和库由 Ascend HDK npu-driver
+#       用户态包提供，CANN toolkit 不含（新瘦身镜像缺此头文件，Build_TF 编译 common 报
+#       "dsmi_common_interface.h: No such file or directory"）。
+#       编译门禁的 arm runner 不挂载宿主机 NPU 驱动，故在镜像内以 --noexec --extract 解包驱动用户态文件
+#       （与 ci-infra 其它 SDK 镜像及 Dockerfile_rec_v2 的做法一致）。
+RUN ARCH=$(uname -m) && \
+    wget -q --no-check-certificate -O /tmp/hdk.run \
+        "https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/Ascend%20HDK/Ascend%20HDK%2025.3.RC1/Ascend-hdk-310p-npu-driver_25.3.rc1_linux-${ARCH}.run" && \
+    mkdir -p /usr/local/Ascend && \
+    echo y | bash /tmp/hdk.run --noexec --extract=/usr/local/Ascend/ && \
+    rm -f /tmp/hdk.run && \
+    chmod -R 755 /usr/local/Ascend/driver/lib64 && \
+    ls -l /usr/local/Ascend/driver/include/dsmi_common_interface.h
+
 # 7.下载并安装 CANN toolkit（同一层完成下载→安装→清理）
 # 已裁剪：不再安装 Ascend-cann-*-ops 算子运行包。依据：Build_TF 门禁只 source ascend-toolkit/set_env.sh，
 # 编译 common/AccCTR/tf_plugin/tf_rec_v1 四个 C++ 动态库，其 CMake 只链接 toolkit 的
