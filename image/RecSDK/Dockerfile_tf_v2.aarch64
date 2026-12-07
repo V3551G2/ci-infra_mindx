@@ -1,0 +1,258 @@
+# RecSDK TF_v2 门禁任务镜像 (Build_TF_v2 / Clangtidy_TF / Clangtidy_TF_v2, 见 .gitcode/workflows/)
+# 目标架构: aarch64 (ARM)
+# 基础 OS: Ubuntu 20.04
+#   与原始镜像 swr.cn-north-4.myhuaweicloud.com/ascend-mindx/recsdk_arm:ubuntu20_tf_v2_A5_20260314
+#   的 base 保持一致 (其 docker history 中 LABEL org.opencontainers.image.version=20.04 可证)。
+#
+# 来源与裁剪说明:
+#   基准文件: docker/Dockerfile.26.2.0-cann9.2.1-ubuntu20.04-py3.7-tf
+#   原则: 先定位任务执行入口 (PR-pipeline_RecSDK.yml -> Build_TF_v2 -> .build_TF_v2.yml)，
+#        再结合源码/构建脚本识别真正的依赖后裁剪。
+#     1) compile 步骤实际执行:
+#          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+#          . /etc/profile
+#          cd training/tf_rec_v2 && python3.7 setup.py
+#        training/tf_rec_v2/setup.py 仅调用 setup_tf1.py 与 ci/scripts/gen_mxrec_tar_pkg.sh，
+#        没有 setup_tf2.py 调用 -> 门禁只构建 TF1 产物。
+#     2) build_tf1.sh 优先 `source /opt/buildtools/tf1_env/bin/activate`，并以
+#        `which python3.7` 推导 python_home 与 lib/python3.7/site-packages/tensorflow_core。
+#        故 /opt/buildtools/tf1_env (TF1.15.0 tensorflow_core + npu_bridge) 必须保留。
+#     3) 门禁编译两组 C++ 动态库:
+#          - training/common/src/build.sh -> CMakeLists (CMAKE_BUILD_TYPE=Release)
+#          - training/tf_rec_v2/mxrec/core/host (ci/scripts/build_core.sh)
+#        common/src/CMakeLists.txt 仅在非 Release 时 add_subdirectory(tests)，Release 下不构建测试，
+#        故源码里 tests 对 aclnnop 的引用不会生效。
+#        CMake 只链接 CANN toolkit 的运行时/工具链库 (ascendcl/ge_executor/gert/runtime/ge_common/
+#        register/graph/ascend_protobuf/error_manager/exe_graph/acl_tdt_channel/acl_tdt_queue) 与
+#        Ascend HDK 驱动用户态库 (drvdsmi_host/profapi/c_sec)，源码中无 AscendC/custom_opp 算子编译。
+#        => 不安装 Ascend-cann-*-ops 算子包 (约省 4~5G；原 A5 镜像装了 950-ops，体积约 15.2GB)。
+#     4) 三方依赖 (pybind11 / securec / spdlog / googletest / emock) 由工作流 prepare_dependency 运行期
+#        下载到 ${ATOMGIT_WORKSPACE}/opensource 与 training/tf_rec_v2/third_party，镜像无需预置。
+#     5) 系统级 pip3.7 安装 npu_bridge/npu_device 供 tf_plugin CMake 链接 site-packages 下的 npu 包。
+#     6) 裁剪: tf2_env(TF2.6.5/npu_device venv，门禁不构建 TF2)、ucx(openmpi 编译不再 --with-ucx)、
+#        tf_rec_v1 预装包(门禁自身从源码编译)、vim/openssh-client/lcov/libpcap-dev/libhdf5-dev 等
+#        非编译必需 apt 包，以及 gcc/cmake/python 安装目录内的文档/测试/缓存。
+#     7) clang-tidy 不预置: Clangtidy_TF 运行期自行 `pip install clang-tidy`；且 Clangtidy_TF/TF_v2 的
+#        execute 脚本都按 `training/torch_rec_v2` 过滤变更文件，对 TF 变更会提前 exit 0，实际不会调用
+#        clang-tidy。故镜像内预置 clang-tidy 对当前门禁无收益。(若后续修正过滤脚本真正检查 tf_rec_v2，
+#        可在本镜像追加 clang-tidy 二进制，参考 image/IndexSDK/script/llvm_22.1.8.sh。)
+FROM ubuntu:20.04
+WORKDIR /tmp
+
+# 设置非交互式安装
+ENV DEBIAN_FRONTEND=noninteractive
+
+# 0. 配置证书（必须在替换apt源之前安装，否则无法访问新源），随后替换为华为云 apt 源
+RUN apt-get update -qq && \
+    apt-get install -y -qq ca-certificates && \
+    update-ca-certificates && \
+    sed -i 's/archive.ubuntu.com/repo.huaweicloud.com/g' /etc/apt/sources.list && \
+    sed -i 's/security.ubuntu.com/repo.huaweicloud.com/g' /etc/apt/sources.list && \
+    rm -rf /var/lib/apt/lists/*
+
+# 1. 安装编译环境
+# 说明: 去掉编译门禁不需要的 openssh-client (工作流用 https clone)、vim、lcov、libpcap-dev。
+#       libhdf5-dev 亦去掉: hdf5 由源码编译到 /usr/local/hdf5 (h5py 指向该前缀)。
+#       liblzma-dev 供 python3.7 的 _lzma 模块编译 (xz 压缩包读取)。
+RUN apt-get update -qq && apt-get install -y -qq wget zlib1g-dev bzip2 libbz2-dev libssl-dev libncurses5-dev \
+    libsqlite3-dev libreadline-dev tk-dev libgdbm-dev xz-utils liblzma-dev libffi-dev patch dos2unix g++ \
+    autoconf automake libtool git net-tools make sudo unzip && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# 1.1 内置 Ascend HDK 驱动用户态文件（头文件 + lib64），供 training/common 编译/链接使用
+# 依据: training/common/src/core/common_func/common_func.cpp #include <dsmi_common_interface.h>，
+#       core/CMakeLists.txt include ${ASCEND_DRIVER_PATH}/include（默认 /usr/local/Ascend/driver/include）
+#       并链接 lib64/driver 下的 drvdsmi_host/error_manager 等库；该头文件和库由 Ascend HDK npu-driver
+#       用户态包提供，CANN toolkit 不含 (缺失会报 dsmi_common_interface.h: No such file or directory)。
+#       编译门禁的 arm runner 不挂载宿主 NPU 驱动，故在镜像内以 --noexec --extract 解包驱动用户态文件
+#       (与 ci-infra 其它 SDK 镜像的做法一致)。
+RUN ARCH=$(uname -m) && \
+    wget -q --no-check-certificate -O /tmp/hdk.run \
+        "https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/Ascend%20HDK/Ascend%20HDK%2025.3.RC1/Ascend-hdk-310p-npu-driver_25.3.rc1_linux-${ARCH}.run" && \
+    mkdir -p /usr/local/Ascend && \
+    echo y | bash /tmp/hdk.run --noexec --extract=/usr/local/Ascend/ && \
+    rm -f /tmp/hdk.run && \
+    chmod -R 755 /usr/local/Ascend/driver/lib64 && \
+    ls -l /usr/local/Ascend/driver/include/dsmi_common_interface.h
+
+# 2.编译安装 GCC 11.2.0（下载→编译→安装→清理在同一层）
+# 流程：下载GCC源码 → 下载4个依赖库(gmp/mpfr/mpc/isl) → configure → make → 安装 → 替换系统libstdc++ → 清理
+RUN wget -q https://mirrors.huaweicloud.com/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz && \
+    tar -zxf gcc-11.2.0.tar.gz && \
+    cd gcc-11.2.0 && \
+    # 下载GCC编译所需的4个数学依赖库
+    wget -q https://mirrors.huaweicloud.com/gnu/gmp/gmp-6.1.0.tar.bz2 && \
+    wget -q https://mirrors.huaweicloud.com/gnu/mpfr/mpfr-3.1.6.tar.bz2 && \
+    wget -q https://mirrors.huaweicloud.com/gnu/mpc/mpc-1.0.3.tar.gz && \
+    wget -q https://gcc.gnu.org/pub/gcc/infrastructure/isl-0.18.tar.bz2 && \
+    # 修复download_prerequisites脚本中tar解压的owner问题（Docker内root用户需要--no-same-owner）
+    sed -i "246s/tar -xf \"\${ar}\"/tar --no-same-owner -xf \"\${ar}\"/" contrib/download_prerequisites && \
+    ./contrib/download_prerequisites && \
+    ./configure --enable-languages=c,c++ --disable-multilib --with-system-zlib --disable-bootstrap --prefix=/usr/local/gcc11.2.0 > /dev/null && \
+    make -j $(nproc) && make install && \
+    # 将新版libstdc++.so.6.0.29复制到系统库目录，确保后续编译的程序能链接到新版C++标准库
+    find /tmp/gcc-11.2.0/ -name libstdc++.so.6.0.29 -exec cp {} /usr/lib/aarch64-linux-gnu/ \; && \
+    rm -rf /tmp/gcc-11.2.0* && \
+    # 裁剪gcc安装目录：保留 bin/lib64/include/libexec(cc1plus等编译必需)，仅删文档与插件
+    rm -rf /usr/local/gcc11.2.0/share/doc /usr/local/gcc11.2.0/share/man /usr/local/gcc11.2.0/share/info && \
+    rm -rf /usr/local/gcc11.2.0/libexec/gcc/*/*/install-tools /usr/local/gcc11.2.0/libexec/gcc/*/*/plugin
+
+ENV LD_LIBRARY_PATH=/usr/local/gcc11.2.0/lib64:$LD_LIBRARY_PATH \
+    PATH=/usr/local/gcc11.2.0/bin:$PATH
+
+# 3.安装cmake-3.22.6（下载→编译→安装→清理在同一层；common/src/CMakeLists.txt 要求 cmake>=3.20）
+RUN wget -q https://cmake.org/files/v3.22/cmake-3.22.6.tar.gz && \
+    . /etc/profile && tar -zxf /tmp/cmake-3.22.6.tar.gz && \
+    cd cmake-3.22.6 && \
+    ./bootstrap > /dev/null && make -j $(nproc) && make install && \
+    rm -rf /tmp/cmake-3.22.6* && \
+    # 裁剪cmake的文档/man/aclocal/emacs（安装于 /usr/local/share 下，仅cmake使用）
+    rm -rf /usr/local/share/doc /usr/local/share/man /usr/local/share/aclocal /usr/local/share/emacs
+
+# 4.安装python3.7.5（下载→编译→安装→清理在同一层，使用系统 openssl）
+RUN wget -q https://mirrors.huaweicloud.com/python/3.7.5/Python-3.7.5.tar.xz && \
+    . /etc/profile && tar -xf /tmp/Python-3.7.5.tar.xz && \
+    cd Python-3.7.5 && \
+    mkdir -p build && cd build && \
+    ../configure --enable-shared --prefix=/usr/local/python3.7.5 > /dev/null && \
+    make -j $(nproc) && make install && \
+    rm -rf /tmp/Python-3.7.5* && \
+    # 裁剪python标准库：删测试套件/IDLE演示等（保留 ensurepip，venv 创建依赖它）
+    rm -rf /usr/local/python3.7.5/lib/python3.7/test /usr/local/python3.7.5/lib/python3.7/idlelib /usr/local/python3.7.5/lib/python3.7/turtledemo && \
+    find /usr/local/python3.7.5 -type d -name '__pycache__' -prune -exec rm -rf {} + && \
+    ldconfig
+
+ENV PATH=/usr/local/python3.7.5/bin:$PATH \
+    LD_LIBRARY_PATH=/usr/local/python3.7.5/lib:$LD_LIBRARY_PATH
+
+# 兜底：写入 /etc/profile.d，确保 SSH 登录 shell 等场景下 LD_LIBRARY_PATH 不丢失
+# (工作流 compile 步骤会 `. /etc/profile`，此处保证 python3.7 共享库可被解析)
+RUN echo 'export LD_LIBRARY_PATH=/usr/local/python3.7.5/lib:$LD_LIBRARY_PATH' > /etc/profile.d/python375.sh
+
+# 将系统 /usr/bin/python3、/usr/bin/python 指向 python3.7.5 (与基准镜像一致)：
+# 工作流 `. /etc/profile` 后 PATH 仍含 /usr/local/python3.7.5/bin，故 which python3.7 可解析；
+# 此处补强直接按绝对路径调用 python3 的场景 (原先的 python3.8 备份为 /usr/bin/python3.bak)。
+RUN [ ! -f /usr/bin/python3 ] || mv /usr/bin/python3 /usr/bin/python3.bak; \
+    ln -sf /usr/local/python3.7.5/bin/python3 /usr/bin/python3 && \
+    ln -sf /usr/local/python3.7.5/bin/python3 /usr/bin/python && \
+    ln -sf /usr/local/python3.7.5/bin/pip3 /usr/bin/pip3
+
+# 配置python源
+RUN mkdir -p ~/.pip && touch ~/.pip/pip.conf && \
+    echo "[global]" > ~/.pip/pip.conf && \
+    echo "trusted-host=mirrors.aliyun.com" >> ~/.pip/pip.conf && \
+    echo "index-url=https://mirrors.aliyun.com/pypi/simple/" >> ~/.pip/pip.conf && \
+    echo "timeout=200" >> ~/.pip/pip.conf
+
+# 5.安装 hdf5 和 h5py（下载→编译→清理在同一层）
+# TF1.15/tf_rec_v1 依赖 h5py；h5py 需针对 hdf5-1.10.5 源码编译
+RUN wget -q https://support.hdfgroup.org/ftp/HDF5/releases/hdf5-1.10/hdf5-1.10.5/src/hdf5-1.10.5.tar.gz && \
+    tar -zxf hdf5-1.10.5.tar.gz && \
+    cd hdf5-1.10.5 && \
+    ./configure --prefix=/usr/local/hdf5 --enable-shared --enable-hl > /dev/null && \
+    make -j $(nproc) && make install && cd .. && rm -rf hdf5-1.10.5*
+
+RUN echo "/usr/local/hdf5/lib" > /etc/ld.so.conf.d/hdf5.conf && ldconfig
+ENV HDF5_DIR=/usr/local/hdf5 \
+PATH=/usr/local/hdf5/bin:$PATH
+
+ENV CPATH=/usr/local/hdf5/include/:/usr/local/hdf5/lib/
+ENV LD_LIBRARY_PATH=/usr/local/hdf5/lib/:$LD_LIBRARY_PATH
+
+RUN mkdir -p /usr/lib/aarch64-linux-gnu && \
+    ln -s /usr/local/hdf5/lib/libhdf5.so /usr/lib/aarch64-linux-gnu/libhdf5.so && \
+    ln -s /usr/local/hdf5/lib/libhdf5_hl.so /usr/lib/aarch64-linux-gnu/libhdf5_hl.so
+
+# 编译安装 h5py（下载→编译→清理在同一层）
+RUN wget -q https://github.com/h5py/h5py/archive/refs/tags/3.1.0.zip -O h5py-3.1.0.zip && \
+    mkdir -p /tmp/wheels && \
+    pip3.7 install --quiet -U pip && \
+    pip3.7 install --quiet "Cython<3" wheel && \
+    unzip h5py-3.1.0.zip && \
+    cd h5py-3.1.0 && \
+    HDF5_DIR=/usr/local/hdf5 python3.7 setup.py bdist_wheel -v && \
+    cp dist/*.whl /tmp/wheels/ && \
+    pip3.7 install --quiet /tmp/wheels/h5py-3.1.0-*.whl -v && \
+    cd .. && rm -rf h5py-3.1.0*
+
+# 6.编译安装 openmpi（源码编译到固定前缀 /usr/local/openmpi，保证 mpicc/mpicxx 路径确定；
+#    common/src/build.sh、CMakeLists(find_package(MPI REQUIRED))、tf1_env 构建均依赖 openmpi）
+#   已裁剪 ucx：编译门禁不跑多机 RDMA，无需 --with-ucx。
+RUN wget -q https://download.open-mpi.org/release/open-mpi/v4.1/openmpi-4.1.5.tar.gz && \
+    . /etc/profile && tar -zxf openmpi-4.1.5.tar.gz && \
+    cd openmpi-4.1.5 && \
+    ./configure --enable-orterun-prefix-by-default --prefix=/usr/local/openmpi CFLAGS="-fPIC" CXXFLAGS="-fPIC" > /dev/null && \
+    make -j $(nproc) && make install && cd .. && \
+    rm -rf openmpi-4.1.5*
+
+# 6.1 将openmpi的库路径永久加入系统动态链接器缓存
+RUN echo "/usr/local/openmpi/lib" > /etc/ld.so.conf.d/openmpi.conf && ldconfig
+
+ENV LD_LIBRARY_PATH=/usr/local/openmpi/lib:$LD_LIBRARY_PATH \
+    PATH=/usr/local/openmpi/bin:$PATH
+
+# 7.设置驱动路径环境变量
+ARG ASCEND_BASE=/usr/local/Ascend
+ENV LD_LIBRARY_PATH=$ASCEND_BASE/driver/lib64:$ASCEND_BASE/driver/lib64/common:$ASCEND_BASE/driver/lib64/driver:$LD_LIBRARY_PATH
+
+# 7.1 定义目标核心类型 (a2/a3/a5)。原镜像 tag 为 A5，此处默认 a5。
+#     注: 本镜像已裁剪 ops 算子包，CORE_TYPE 仅用于 tag/元信息一致性，不再影响安装内容。
+ARG CORE_TYPE=a5
+ENV CORE_TYPE=${CORE_TYPE}
+
+# 8.下载并安装 CANN toolkit（同一层完成下载→安装→清理）
+# 已裁剪: 不安装 Ascend-cann-*-ops 算子包。依据见文件头 (Release 编译不构建 tests，源码无 aclnnop/AscendC)。
+#         Build_TF_v2 只 source ascend-toolkit/set_env.sh 并编译 common + tf_rec_v2 mxrec/core/host。
+RUN ARCH=$(uname -m) && \
+    TOOLKIT_URL_PREFIX="https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.2.1" && \
+    TOOLKIT_URL="${TOOLKIT_URL_PREFIX}/Ascend-cann-toolkit_9.2.1_linux-${ARCH}.run" && \
+    wget -q "$TOOLKIT_URL" && \
+    chmod +x Ascend-cann-toolkit_*.run && \
+    bash Ascend-cann-toolkit_9.2.1*.run --quiet --install && \
+    rm -f Ascend-cann-*.run
+
+# 9.下载 TF/NPU 包 → 创建 tf1_env → 安装 → 清理（全部在同一层，避免中间层占用空间）
+# tf1_env 与 build_tf1.sh 一一对应: TF1.15.0(tensorflow_core) + npu_bridge 1.15.0。
+# 不预装 tf_rec_v1：门禁任务本身就是从源码编译它；系统级 npu_bridge/npu_device 供 tf_plugin CMake 链接使用。
+RUN ARCH=$(uname -m) && \
+    # === 1. 按架构下载 TF/NPU 包 ===
+    wget -q https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/MindX/OpenSource/python/packages/tensorflow-1.15.0-cp37-cp37m-manylinux2014_aarch64.whl && \
+    wget -q https://gitcode.com/cann/tensorflow/releases/download/tfa_v0.0.48_9.0.0/npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl && \
+    wget -q https://gitcode.com/cann/tensorflow/releases/download/tfa_v0.0.48_9.0.0/npu_device-2.6.5-py3-none-manylinux2014_aarch64.whl && \
+    # === 2. 创建 tf1_env (TF 1.15 + npu_bridge) ===
+    # openmpi 为源码编译安装到固定前缀 /usr/local/openmpi，mpicc/mpicxx 路径确定存在
+    export CC=/usr/local/openmpi/bin/mpicc && \
+    export CXX=/usr/local/openmpi/bin/mpicxx && \
+    python3.7 -m venv /opt/buildtools/tf1_env && \
+    /opt/buildtools/tf1_env/bin/pip install --quiet -U pip && \
+    /opt/buildtools/tf1_env/bin/pip install --quiet /tmp/wheels/h5py-3.1.0-*.whl && \
+    /opt/buildtools/tf1_env/bin/pip install --quiet tensorflow-1.15.0-cp37-cp37m-manylinux2014_aarch64.whl && \
+    /opt/buildtools/tf1_env/bin/pip install --quiet npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl && \
+    # horovod 0.22.1 构建轮子时 setup_requires=完整 require_list(cffi/cloudpickle/psutil/pyyaml);
+    # 若未预装, setuptools 会走已废弃的 easy_install/fetch_build_eggs 现场构建, 在 py3.7 下报 SyntaxError.
+    # 这里预装全部运行期依赖, 令 fetch_build_eggs 直接命中, 不触发 easy_install.
+    # protobuf: TF1.15 仅要求 >=3.6.1 且无上限, py3.7 下 pip 会装 4.x, 导致 import tensorflow 失败
+    #   (Descriptors cannot be created / upb). CI requirements 固定 3.20.3, 这里显式 pin 同一版本.
+    /opt/buildtools/tf1_env/bin/pip install --quiet sympy scipy pandas tf_slim mpi4py cffi cloudpickle psutil pyyaml protobuf==3.20.3 && \
+    HOROVOD_WITH_MPI=1 HOROVOD_WITH_TENSORFLOW=1 /opt/buildtools/tf1_env/bin/pip install --quiet horovod==0.22.1 --no-cache-dir && \
+    # === 3. 系统pip安装npu包（供 tf_plugin CMake 及非venv环境使用）===
+    pip3.7 install --quiet -U pip && \
+    pip3.7 install --quiet npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl --force-reinstall && \
+    pip3.7 install --quiet npu_device-2.6.5-py3-none-manylinux2014_aarch64.whl --force-reinstall && \
+    pip3.7 install --quiet packaging numpy && \
+    # === 4. 清理pip缓存、venv内__pycache__与所有下载的临时文件（保留 TF 完整包，切勿裁剪 keras 等运行必需模块）===
+    rm -rf /root/.cache/pip && \
+    find /opt/buildtools -type d -name '__pycache__' -prune -exec rm -rf {} + && \
+    rm -rf /tmp/*
+
+WORKDIR /home
+
+# 设置脚本所需变量值
+ENV ASCEND_SOFTWARE_NAME="RecSDK"
+ENV ASCEND_SOFTWARE_VERSION="26.2.0"
+
+COPY scripts/banner.sh /usr/local/bin/banner.sh
+RUN chmod +x /usr/local/bin/banner.sh
+
+ENTRYPOINT ["/usr/local/bin/banner.sh"]
+CMD ["/bin/bash"]

@@ -48,7 +48,7 @@ jobs:
               "MindCluster": ["mindcluster-ut-python-x86_64", "mindcluster-ut-cpp-x86_64"],
               "AgentSDK": ["agentsdk-aarch64", "agentsdk-ut-x86_64", "agentsdk-presmoke-aura-aarch64", "agentsdk-presmoke-claw-aarch64"],
               "MultimodalSDK": ["multimodalsdk-aarch64", "multimodalsdk-presmoke-aarch64"],
-              "RecSDK": ["recsdk-rec-v1-aarch64", "recsdk-rec-v2-x86_64", "recsdk-tf-v1-aarch64"],
+              "RecSDK": ["recsdk-rec-v1-aarch64", "recsdk-rec-v2-x86_64", "recsdk-tf-v1-aarch64", "recsdk-tf-v2-aarch64"],
           }
 
           tag_input = os.environ.get("TAG_INPUT", "")
