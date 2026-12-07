@@ -216,9 +216,11 @@ RUN ARCH=$(uname -m) && \
 # 不预装 tf_rec_v1：门禁任务本身就是从源码编译它；系统级 npu_bridge/npu_device 供 tf_plugin CMake 链接使用。
 RUN ARCH=$(uname -m) && \
     # === 1. 按架构下载 TF/NPU 包 ===
-    wget -q https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/MindX/OpenSource/python/packages/tensorflow-1.15.0-cp37-cp37m-manylinux2014_aarch64.whl && \
-    wget -q https://gitcode.com/cann/tensorflow/releases/download/tfa_v0.0.48_9.0.0/npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl && \
-    wget -q https://gitcode.com/cann/tensorflow/releases/download/tfa_v0.0.48_9.0.0/npu_device-2.6.5-py3-none-manylinux2014_aarch64.whl && \
+    # gitcode.com 在 GitHub runner 上对 wget 默认 UA 返回 HTTP 错误响应(wget exit 8)；改用浏览器 UA 并加重试。
+    WGET_OPTS="-nv --user-agent=Mozilla/5.0 --tries=5 --timeout=90 --waitretry=15 --retry-connrefused" && \
+    wget $WGET_OPTS https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/MindX/OpenSource/python/packages/tensorflow-1.15.0-cp37-cp37m-manylinux2014_aarch64.whl && \
+    wget $WGET_OPTS https://gitcode.com/cann/tensorflow/releases/download/tfa_v0.0.48_9.0.0/npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl && \
+    wget $WGET_OPTS https://gitcode.com/cann/tensorflow/releases/download/tfa_v0.0.48_9.0.0/npu_device-2.6.5-py3-none-manylinux2014_aarch64.whl && \
     # === 2. 创建 tf1_env (TF 1.15 + npu_bridge) ===
     # openmpi 为源码编译安装到固定前缀 /usr/local/openmpi，mpicc/mpicxx 路径确定存在
     export CC=/usr/local/openmpi/bin/mpicc && \
