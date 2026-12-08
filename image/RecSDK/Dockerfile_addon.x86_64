@@ -117,10 +117,18 @@ ENV LD_LIBRARY_PATH=/usr/local/gcc11.2.0/lib64:$LD_LIBRARY_PATH \
     PATH=/usr/local/gcc11.2.0/bin:$PATH
 
 # 将 gcc11 设为系统默认编译器（供 op_builder 的 `which g++` 与 CMake 使用）
+# 说明: 门禁 op_builder 生成的算子工程由 CMake 按默认规则探测编译器, 即直接使用 PATH 中的
+#       `cc` / `c++`（CMAKE_CROSS_PLATFORM_COMPILER 仅在交叉编译时生效, 本工程 ENABLE_CROSS_COMPILE=False 时不生效）。
+#       CentOS7 自带 gcc-c++ 的 /usr/bin/c++ 是 gcc 4.8.5 实体, 仅改 gcc/g++ 不够,
+#       必须把 cc / c++ 一并指向 gcc11, 否则 CXX 回落到 4.8.5（不支持 __has_include / [[maybe_unused]]）,
+#       导致 fused_sgd 的 op_host/log_base.h 预处理报 "missing binary operator before token ("。
 RUN mv /usr/bin/gcc /usr/bin/gcc.bak && \
     mv /usr/bin/g++ /usr/bin/g++.bak && \
+    rm -f /usr/bin/cc /usr/bin/c++ && \
     ln -s /usr/local/gcc11.2.0/bin/gcc /usr/bin/gcc && \
-    ln -s /usr/local/gcc11.2.0/bin/g++ /usr/bin/g++
+    ln -s /usr/local/gcc11.2.0/bin/g++ /usr/bin/g++ && \
+    ln -s /usr/local/gcc11.2.0/bin/gcc /usr/bin/cc && \
+    ln -s /usr/local/gcc11.2.0/bin/g++ /usr/bin/c++
 
 # 3. 源码编译安装 cmake 3.22.6（下载→编译→安装→裁剪同一层）
 RUN wget -q https://cmake.org/files/v3.22/cmake-3.22.6.tar.gz && \
