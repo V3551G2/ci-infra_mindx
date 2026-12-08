@@ -211,16 +211,25 @@ RUN ARCH=$(uname -m) && \
     bash Ascend-cann-toolkit_9.2.1*.run --quiet --install && \
     rm -f Ascend-cann-*.run
 
-# 9.下载 TF/NPU 包 → 创建 tf1_env → 安装 → 清理（全部在同一层，避免中间层占用空间）
+# 8.1 内置 gitcode 依赖 wheel（npu_bridge / npu_device, aarch64）
+#   背景: gitcode.com/cann/tensorflow 的 release 下载在 GitHub runner 上返回 HTTP 418
+#        （反爬/出口封锁；本地与中国出口访问正常）。换浏览器 UA、加重试(--tries/--retry-connrefused)
+#        均无效——418 是确定性的 HTTP 状态码拦截，且 wget 默认不对 HTTP 错误重试。
+#   方案: 将该 release 的 aarch64 版原文件随构建上下文内置，运行期不再访问 gitcode。
+#        文件位于 image/RecSDK/wheels/（构建上下文 = image/RecSDK，见 .github/workflows/build-docker-images.yml）。
+#   来源: https://gitcode.com/cann/tensorflow/releases/download/tfa_v0.0.48_9.0.0/
+#         npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl (1710023 bytes)
+#         npu_device-2.6.5-py3-none-manylinux2014_aarch64.whl (2319921 bytes)
+COPY wheels/npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl \
+    wheels/npu_device-2.6.5-py3-none-manylinux2014_aarch64.whl \
+    /tmp/wheels/
+
+# 9.下载 TF 包(走 OBS) → 创建 tf1_env → 安装 → 清理（全部在同一层，避免中间层占用空间）
 # tf1_env 与 build_tf1.sh 一一对应: TF1.15.0(tensorflow_core) + npu_bridge 1.15.0。
 # 不预装 tf_rec_v1：门禁任务本身就是从源码编译它；系统级 npu_bridge/npu_device 供 tf_plugin CMake 链接使用。
 RUN ARCH=$(uname -m) && \
-    # === 1. 按架构下载 TF/NPU 包 ===
-    # gitcode.com 在 GitHub runner 上对 wget 默认 UA 返回 HTTP 错误响应(wget exit 8)；改用浏览器 UA 并加重试。
-    WGET_OPTS="-nv --user-agent=Mozilla/5.0 --tries=5 --timeout=90 --waitretry=15 --retry-connrefused" && \
-    wget $WGET_OPTS https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/MindX/OpenSource/python/packages/tensorflow-1.15.0-cp37-cp37m-manylinux2014_aarch64.whl && \
-    wget $WGET_OPTS https://gitcode.com/cann/tensorflow/releases/download/tfa_v0.0.48_9.0.0/npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl && \
-    wget $WGET_OPTS https://gitcode.com/cann/tensorflow/releases/download/tfa_v0.0.48_9.0.0/npu_device-2.6.5-py3-none-manylinux2014_aarch64.whl && \
+    # === 1. 下载 TF 包（OBS 可达）；npu_bridge/npu_device 已内置到 /tmp/wheels，见 8.1，不再走 gitcode ===
+    wget -q https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/MindX/OpenSource/python/packages/tensorflow-1.15.0-cp37-cp37m-manylinux2014_aarch64.whl && \
     # === 2. 创建 tf1_env (TF 1.15 + npu_bridge) ===
     # openmpi 为源码编译安装到固定前缀 /usr/local/openmpi，mpicc/mpicxx 路径确定存在
     export CC=/usr/local/openmpi/bin/mpicc && \
@@ -229,7 +238,7 @@ RUN ARCH=$(uname -m) && \
     /opt/buildtools/tf1_env/bin/pip install --quiet -U pip && \
     /opt/buildtools/tf1_env/bin/pip install --quiet /tmp/wheels/h5py-3.1.0-*.whl && \
     /opt/buildtools/tf1_env/bin/pip install --quiet tensorflow-1.15.0-cp37-cp37m-manylinux2014_aarch64.whl && \
-    /opt/buildtools/tf1_env/bin/pip install --quiet npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl && \
+    /opt/buildtools/tf1_env/bin/pip install --quiet /tmp/wheels/npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl && \
     # horovod 0.22.1 构建轮子时 setup_requires=完整 require_list(cffi/cloudpickle/psutil/pyyaml);
     # 若未预装, setuptools 会走已废弃的 easy_install/fetch_build_eggs 现场构建, 在 py3.7 下报 SyntaxError.
     # 这里预装全部运行期依赖, 令 fetch_build_eggs 直接命中, 不触发 easy_install.
@@ -239,8 +248,8 @@ RUN ARCH=$(uname -m) && \
     HOROVOD_WITH_MPI=1 HOROVOD_WITH_TENSORFLOW=1 /opt/buildtools/tf1_env/bin/pip install --quiet horovod==0.22.1 --no-cache-dir && \
     # === 3. 系统pip安装npu包（供 tf_plugin CMake 及非venv环境使用）===
     pip3.7 install --quiet -U pip && \
-    pip3.7 install --quiet npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl --force-reinstall && \
-    pip3.7 install --quiet npu_device-2.6.5-py3-none-manylinux2014_aarch64.whl --force-reinstall && \
+    pip3.7 install --quiet /tmp/wheels/npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl --force-reinstall && \
+    pip3.7 install --quiet /tmp/wheels/npu_device-2.6.5-py3-none-manylinux2014_aarch64.whl --force-reinstall && \
     pip3.7 install --quiet packaging numpy && \
     # === 4. 清理pip缓存、venv内__pycache__与所有下载的临时文件（保留 TF 完整包，切勿裁剪 keras 等运行必需模块）===
     rm -rf /root/.cache/pip && \
