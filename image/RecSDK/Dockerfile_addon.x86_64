@@ -1,6 +1,6 @@
 # RecSDK add-on 门禁任务镜像 (Build_add_ons)
 # 目标架构: x86_64   默认 AI Core: ai_core-Ascend910B1 (A2 / v220 剖面)
-# 基础 OS:  CentOS 7.6.1810
+# 基础 OS:  CentOS 7.6.1810 
 #
 # 来源与裁剪说明:
 #   基准文件:

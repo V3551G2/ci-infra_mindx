@@ -1,6 +1,6 @@
 # RecSDK 自研算子门禁任务镜像 (Build_ops_A5)
 # 目标架构: x86_64   默认 AI Core: ai_core-Ascend950 (A5 / c310 剖面)
-# 基础 OS:  CentOS 7.6.1810
+# 基础 OS:  CentOS 7.6.1810 
 #
 # 来源与裁剪说明:
 #   基准文件:
