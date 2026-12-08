@@ -1,0 +1,219 @@
+# RecSDK 自研算子门禁任务镜像 (Build_ops_A5)
+# 目标架构: x86_64   默认 AI Core: ai_core-Ascend950 (A5 / c310 剖面)
+# 基础 OS:  CentOS 7.6.1810
+#
+# 来源与裁剪说明:
+#   基准文件:
+#     - RecSDK develop: docker/Dockerfile.26.2.0-cann9.2.1-ubuntu22.04-py3.11-pt (26.2.0 软件栈基线:
+#       gcc 11.2.0 / cmake 3.22.6 / python3.11.0 / CANN 9.2.1 toolkit)
+#     - docs/zh/torch/build_torch_rec_images/Dockerfile_centos (原 CentOS 配方: base、源码编译 gcc11.2.0、
+#       软链 /usr/bin/gcc→gcc11 的做法)
+#   流程: 先在 .gitcode/workflows/PR-pipeline_RecSDK.yml 定位 Build_ops_A5 任务, 其 uses
+#         .gitcode/workflows/.build_ops_A5.yml, 再通过源码/构建脚本识别真实依赖后裁剪。
+#
+#   1) 任务入口 (.build_ops_A5.yml: JOB_compile，容器 options=--user root, runs-on x86 cpu=32):
+#        prepare_dependency: 下载 opensource 依赖并把 json-3.9.1.tar.gz 拷入
+#                            cust_op/ascendc_op/build/scripts/onnx_plugin/; git submodule update --init --recursive
+#        compile:
+#          sed -i '88d' /etc/profile                 # 删原镜像 /etc/profile 第88行(devtoolset enable)，令 gcc11 生效
+#          echo ... > /etc/ascend_install.info        # 门禁自行写入，镜像无需预置
+#          source /usr/local/Ascend/cann/set_env.sh
+#          export PATH=/usr/local/python3.11.0/bin:$PATH
+#          export LD_LIBRARY_PATH=/usr/local/python3.11.0/lib:/usr/local/Ascend/driver/driver/lib64:/usr/local/Ascend/driver/lib64/driver:$LD_LIBRARY_PATH
+#          change.txt 由 `grep -E '/v220/|/c310/' | awk -F'/' '{print $4}'` 生成(即算子目录名);
+#          逐算子编译: cd cust_op/ascendc_op/ai_core_op/<dir>/c310 && bash run.sh; 产物 custom_opp*.run
+#          (排除 cmake/common/hstu_v2/lccl/pcie_through; 不 clone catlass)
+#
+#   2) run.sh -> cust_op/ascendc_op/scripts/op_builder_utils.sh:build_and_install_operator 的真实依赖:
+#        check_system_and_cann : 读 /etc/os-release 取 OS_ID(=centos)、`which g++` 取 GPP_PATH(需 g++ 在 PATH)
+#        gen_build_dir         : 调 CANN toolkit 自带 `msopgen gen -c ai_core-Ascend950 ...` 生成算子工程
+#        configure_cmake_presets: `python3 -c` 读 config/transform.json; 把 CMakePresets 占位
+#                                 ASCEND_CANN_PACKAGE_PATH=/usr/local/Ascend/cann 替换为 ${ASCEND_TOOLKIT_HOME};
+#                                 把 /usr/bin/aarch64-linux-gnu-g++ 替换为 ${GPP_PATH}
+#        prepare_and_build     : 执行工程内 build.sh -> `cmake --preset=default`(cmakeMinimumRequired 3.16)
+#      => 真正依赖仅: gcc11(g++)、cmake(>=3.16)、python3.11、CANN toolkit(含 msopgen 与 AscendC 编译器)、git。
+#
+#   3) 不安装 Ascend-cann-950-ops 算子运行包(约省 4~5G): 编译所需 aclnn_*.h / aclnn_*.cpp / op_proto.cc 由
+#        op_host/CMakeLists.txt 的 npu_op_code_gen 经 msopgen(CANN toolkit) 自动生成(见其中 file(GLOB autogen_aclnn_src)),
+#        并非 ops 包提供; securec.h 亦由 toolkit 提供。ops 包仅为运行期 NPU 算子执行所需, 编译门禁不需要。
+#        注: 该判断与 Build_torchrec_v2 不同——后者 dynamic_emb 源码直接 #include <aclnnop/aclnn_*.h>,
+#            必须装 ops; 而本任务自研算子源码无任何 aclnnop 直接依赖, 全目录 grep 仅命中 README 与 CMakeLists。
+#   4) 不预置 torch / torch_npu / fbgemm / pybind11 等 pip ML 包: 本任务只做 AscendC 自定义算子编译, 与训练框架无关。
+#   5) 去掉原 CentOS 配方中的运行期/双机训练依赖(openmpi-devel、hdf5-devel、devtoolset-7、centos-release-scl、
+#        openssh-server、vim、lcov、外网无关工具), 仅保留编译链所需。
+#   6) 不向 /etc/profile 追加任何行: 官方 centos:7.6.1810 的 /etc/profile 行数 (<88), 故门禁的
+#        `sed -i '88d' /etc/profile` 在本镜像中为 no-op, 不会破坏 profile; gcc11 已直接软链为 /usr/bin/gcc, 不依赖 profile。
+#   7) 仍内置 Ascend HDK 驱动用户态文件(--noexec 解包): 门禁 LD_LIBRARY_PATH 显式引用 /usr/local/Ascend/driver 路径,
+#        与原镜像结构保持一致(编译门禁的 x86 CPU runner 不挂载宿主机 NPU 驱动)。
+#
+#   注: 源镜像 base = CentOS 7.6.1810 (docker history LABEL build-date=20181204 即 centos:7.6.1810),
+#       且 op_builder 以 OS_ID(=centos) 命名产物(custom_opp_centos_x86_64.run), 故本镜像严格沿用同一 base。
+#       CentOS 7 已 EOL, 官方 mirror.centos.org 失效, yum 源改用华为云 centos-vault 7.6.1810。
+FROM centos:7.6.1810
+WORKDIR /tmp
+
+# 0. 替换 yum 源为华为云 centos-vault 7.6.1810（CentOS 7 已 EOL，官方源失效）
+RUN rm -f /etc/yum.repos.d/*.repo && \
+    printf '%s\n' \
+      '[base]' \
+      'name=CentOS-7.6.1810 - Base' \
+      'baseurl=https://mirrors.huaweicloud.com/centos-vault/7.6.1810/os/$basearch/' \
+      'gpgcheck=1' \
+      'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7' \
+      'enabled=1' \
+      '' \
+      '[updates]' \
+      'name=CentOS-7.6.1810 - Updates' \
+      'baseurl=https://mirrors.huaweicloud.com/centos-vault/7.6.1810/updates/$basearch/' \
+      'gpgcheck=1' \
+      'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7' \
+      'enabled=1' \
+      '' \
+      '[extras]' \
+      'name=CentOS-7.6.1810 - Extras' \
+      'baseurl=https://mirrors.huaweicloud.com/centos-vault/7.6.1810/extras/$basearch/' \
+      'gpgcheck=1' \
+      'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7' \
+      'enabled=1' \
+      '' \
+      '[centosplus]' \
+      'name=CentOS-7.6.1810 - Plus' \
+      'baseurl=https://mirrors.huaweicloud.com/centos-vault/7.6.1810/centosplus/$basearch/' \
+      'gpgcheck=1' \
+      'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7' \
+      'enabled=0' \
+      > /etc/yum.repos.d/CentOS-Base.repo && \
+    yum makecache
+
+# 1. 安装编译环境
+# 说明: 去掉原 CentOS 配方中门禁不需要的运行期/双机训练包(openmpi-devel、hdf5-devel、devtoolset/scl、
+#       openssh-*、vim、lcov、net-tools、db4-devel、libpcap-devel、tk-devel、dos2unix、e2fsprogs、sudo 等)。
+#       zlib-devel 供 gcc `--with-system-zlib`; bzip2/xz/tar 供解压 gcc 前置依赖; gcc-c++(4.8.5) 作宿主编译器;
+#       git 供门禁 `git submodule update`; which/gawk/findutils/util-linux 供 op_builder_utils.sh(`which g++`/awk/find/readlink)。
+RUN yum -y install make wget unzip tar xz zlib-devel bzip2 bzip2-devel openssl-devel ncurses-devel \
+    readline-devel sqlite-devel gdbm-devel libffi-devel patch which findutils util-linux gawk gcc-c++ git && \
+    yum clean all && \
+    rm -rf /var/cache/yum
+
+# 2. 源码编译安装 gcc 11.2.0（宿主 gcc 4.8.5 全 bootstrap；下载→编译→安装→设为系统默认→裁剪，全部同一层）
+# 流程: 下载 gcc 源码与 gmp/mpfr/mpc/isl → configure → make → make install
+#       → 将新 libstdc++.so.6.0.29 拷入 /lib64 → 软链 /usr/bin/gcc(/g++) 指向 gcc11
+# 说明: 原 CentOS 配方未用 --disable-bootstrap，此处保持一致(全 bootstrap 兼容性最好)。
+RUN wget -q https://mirrors.huaweicloud.com/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz && \
+    tar -zxf gcc-11.2.0.tar.gz && \
+    cd gcc-11.2.0 && \
+    wget -q https://mirrors.huaweicloud.com/gnu/gmp/gmp-6.1.0.tar.bz2 && \
+    wget -q https://mirrors.huaweicloud.com/gnu/mpfr/mpfr-3.1.6.tar.bz2 && \
+    wget -q https://mirrors.huaweicloud.com/gnu/mpc/mpc-1.0.3.tar.gz && \
+    wget -q https://gcc.gnu.org/pub/gcc/infrastructure/isl-0.18.tar.bz2 && \
+    # 修复 download_prerequisites 中 tar 解压 owner 问题（Docker 内 root 需 --no-same-owner）
+    sed -i "246s/tar -xf \"\${ar}\"/tar --no-same-owner -xf \"\${ar}\"/" contrib/download_prerequisites && \
+    ./contrib/download_prerequisites && \
+    ./configure --enable-languages=c,c++ --disable-multilib --with-system-zlib --prefix=/usr/local/gcc11.2.0 > /dev/null && \
+    make -j $(nproc) && make -j install && cd .. && \
+    find gcc-11.2.0/ -name libstdc++.so.6.0.29 -exec cp {} /lib64/ \; && \
+    rm -rf gcc-11.2.0* && \
+    # 裁剪 gcc 安装目录内文档/插件(保留 bin/lib64/include/libexec 编译必需部分)
+    rm -rf /usr/local/gcc11.2.0/share/doc /usr/local/gcc11.2.0/share/man /usr/local/gcc11.2.0/share/info && \
+    rm -rf /usr/local/gcc11.2.0/libexec/gcc/*/*/install-tools /usr/local/gcc11.2.0/libexec/gcc/*/*/plugin
+
+ENV LD_LIBRARY_PATH=/usr/local/gcc11.2.0/lib64:$LD_LIBRARY_PATH \
+    PATH=/usr/local/gcc11.2.0/bin:$PATH
+
+# 将 gcc11 设为系统默认编译器（供 op_builder 的 `which g++` 与 CMake 使用）
+# 说明: 门禁 op_builder 生成的算子工程由 CMake 按默认规则探测编译器, 即直接使用 PATH 中的
+#       `cc` / `c++`（CMAKE_CROSS_PLATFORM_COMPILER 仅在交叉编译时生效, 本工程 ENABLE_CROSS_COMPILE=False 时不生效）。
+#       CentOS7 自带 gcc-c++ 的 /usr/bin/c++ 是 gcc 4.8.5 实体, 仅改 gcc/g++ 不够,
+#       必须把 cc / c++ 一并指向 gcc11, 否则 CXX 回落到 4.8.5（不支持 __has_include / [[maybe_unused]]）,
+#       导致 fused_sgd 的 op_host/log_base.h 预处理报 "missing binary operator before token ("。
+RUN mv /usr/bin/gcc /usr/bin/gcc.bak && \
+    mv /usr/bin/g++ /usr/bin/g++.bak && \
+    rm -f /usr/bin/cc /usr/bin/c++ && \
+    ln -s /usr/local/gcc11.2.0/bin/gcc /usr/bin/gcc && \
+    ln -s /usr/local/gcc11.2.0/bin/g++ /usr/bin/g++ && \
+    ln -s /usr/local/gcc11.2.0/bin/gcc /usr/bin/cc && \
+    ln -s /usr/local/gcc11.2.0/bin/g++ /usr/bin/c++
+
+# 3. 源码编译安装 cmake 3.22.6（下载→编译→安装→裁剪同一层）
+RUN wget -q https://cmake.org/files/v3.22/cmake-3.22.6.tar.gz && \
+    gcc -v && tar -zxf cmake-3.22.6.tar.gz && \
+    cd cmake-3.22.6 && \
+    ./bootstrap > /dev/null && make -j $(nproc) && make install && cd .. && \
+    rm -rf cmake-3.22.6* && \
+    # 裁剪 cmake 文档/man/aclocal/emacs
+    rm -rf /usr/local/share/doc /usr/local/share/man /usr/local/share/aclocal /usr/local/share/emacs
+
+# 4. 源码编译安装 python3.11.0（下载→编译→安装→裁剪同一层）
+RUN wget -q https://mirrors.huaweicloud.com/python/3.11.0/Python-3.11.0.tar.xz && \
+    gcc -v && tar -xf Python-3.11.0.tar.xz && \
+    cd Python-3.11.0 && \
+    mkdir -p build && cd build && \
+    ../configure --enable-shared --prefix=/usr/local/python3.11.0 > /dev/null && \
+    make -j $(nproc) && make install && \
+    cd ../../ && rm -rf Python-3.11.0* && \
+    # 裁剪 python 标准库测试套件/IDLE/演示
+    rm -rf /usr/local/python3.11.0/lib/python3.11/test /usr/local/python3.11.0/lib/python3.11/idlelib /usr/local/python3.11.0/lib/python3.11/turtledemo && \
+    find /usr/local/python3.11.0 -type d -name '__pycache__' -prune -exec rm -rf {} + && \
+    ldconfig
+
+ENV PATH=/usr/local/python3.11.0/bin:$PATH \
+    LD_LIBRARY_PATH=/usr/local/python3.11.0/lib:$LD_LIBRARY_PATH
+
+# 兜底：写入 /etc/profile.d，确保登录 shell 场景 PATH/LD_LIBRARY_PATH 不丢失（非登录进程走镜像 ENV）
+RUN echo 'export PATH=/usr/local/python3.11.0/bin:$PATH' > /etc/profile.d/python311.sh && \
+    echo 'export LD_LIBRARY_PATH=/usr/local/python3.11.0/lib:$LD_LIBRARY_PATH' >> /etc/profile.d/python311.sh
+
+# 不覆盖 /usr/bin/python（CentOS 的 python2，yum/系统工具依赖它）；仅补齐系统不存在的 python3/pip3 简写
+RUN ln -sf /usr/local/python3.11.0/bin/python3 /usr/bin/python3 && \
+    ln -sf /usr/local/python3.11.0/bin/pip3 /usr/bin/pip3
+
+# 配置 pip 源（华为云；门禁本身不做 pip 安装，仅保证运行期可用）
+RUN mkdir -p ~/.pip && \
+    printf '%s\n' \
+      '[global]' \
+      'index-url=https://repo.huaweicloud.com/repository/pypi/simple/' \
+      'trusted-host=repo.huaweicloud.com' \
+      'timeout=600' \
+      'retries=10' \
+      > ~/.pip/pip.conf
+
+# 5. 设置驱动路径环境变量
+ARG ASCEND_BASE=/usr/local/Ascend
+ENV LD_LIBRARY_PATH=$ASCEND_BASE/driver/lib64:$ASCEND_BASE/driver/lib64/common:$ASCEND_BASE/driver/lib64/driver:$LD_LIBRARY_PATH
+
+# 6. 内置 Ascend HDK 驱动用户态文件（头文件 + lib64，--noexec 解包）
+# 说明: 门禁 LD_LIBRARY_PATH 显式引用 /usr/local/Ascend/driver/{,driver}/lib64，与原镜像结构一致。
+#       编译门禁 x86 CPU runner 不挂载宿主机 NPU 驱动，故镜像内解包驱动用户态文件
+#       （与 ci-infra 其它 SDK 镜像 Ascend_HDK_25.3.RC1 的做法一致，如 Dockerfile_rec_v2.x86_64）。
+RUN wget -q --no-check-certificate -O /tmp/hdk.run \
+        "https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/Ascend%20HDK/Ascend%20HDK%2025.3.RC1/Ascend-hdk-310p-npu-driver_25.3.rc1_linux-x86-64.run" && \
+    mkdir -p /usr/local/Ascend && \
+    echo y | bash /tmp/hdk.run --noexec --extract=/usr/local/Ascend/ && \
+    rm -f /tmp/hdk.run && \
+    chmod -R 755 /usr/local/Ascend/driver/lib64
+
+# 7. 下载并安装 CANN 9.2.1 toolkit（下载→安装→清理→软链同一层）
+# 已裁剪: 不安装 Ascend-cann-950-ops 算子运行包（约省 4~5G）。依据见文件头第 3 条: aclnn 头/源由 msopgen 自动生成。
+# 兼容: CANN 默认安装于 /usr/local/Ascend/ascend-toolkit，而门禁硬编码 source /usr/local/Ascend/cann/set_env.sh，
+#       故软链 /usr/local/Ascend/cann → ascend-toolkit/latest 的实际目录，保证该路径存在且提供 set_env.sh / msopgen。
+RUN ARCH=$(uname -m) && \
+    TOOLKIT_URL="https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.2.1/Ascend-cann-toolkit_9.2.1_linux-${ARCH}.run" && \
+    wget -q "$TOOLKIT_URL" && \
+    chmod +x Ascend-cann-toolkit_*.run && \
+    bash Ascend-cann-toolkit_9.2.1*.run --quiet --install && \
+    rm -f Ascend-cann-*.run && \
+    CANN_REAL_DIR="$(readlink -f /usr/local/Ascend/ascend-toolkit/latest 2>/dev/null || echo /usr/local/Ascend/ascend-toolkit)" && \
+    ln -sfn "$CANN_REAL_DIR" /usr/local/Ascend/cann && \
+    ls -l /usr/local/Ascend/cann/set_env.sh
+
+WORKDIR /home
+
+# 设置脚本所需变量值
+ENV ASCEND_SOFTWARE_NAME="RecSDK"
+ENV ASCEND_SOFTWARE_VERSION="26.2.0"
+
+COPY scripts/banner.sh /usr/local/bin/banner.sh
+RUN chmod +x /usr/local/bin/banner.sh
+
+ENTRYPOINT ["/usr/local/bin/banner.sh"]
+CMD ["/bin/bash"]
