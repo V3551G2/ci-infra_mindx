@@ -110,6 +110,11 @@ jobs:
           docker system prune -af
           sudo apt clean && sudo apt autoremove -y
           df -h
+          # 跨境 push 大层易停滞：把 daemon 上传并发降为 1（默认 5）。
+          # 默认 5 路大层并行上传会互相抢占细链路带宽，导致没有任何一层能在超时窗口内传完。
+          echo '{"max-concurrent-uploads": 1}' | sudo tee /etc/docker/daemon.json > /dev/null
+          sudo systemctl restart docker 2>/dev/null || sudo service docker restart
+          docker info | grep -i 'max-concurrent-uploads' || true
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -138,27 +143,28 @@ jobs:
           REMOTE_IMAGE="${{ env.REGISTRY }}/${{ env.SWR_ORG }}/${{ env.IMAGE_NAME }}:${IMAGE_TAG}"
           docker tag "${IMAGE_TAG}" "${REMOTE_IMAGE}"
           if [ "$SWR_LOGIN_OK" = "true" ]; then
-            # 大镜像跨境 push 容易挂死：单次 push 设 30min 超时并自动重试。
-            # docker push 支持层断点续传（已推层直接 Layer already exists），重试代价低。
-            echo "Pushing ${REMOTE_IMAGE} (max 5 attempts, 30min timeout each)..."
+            # 跨境 push 大层易停滞：单次超时从 30min 放宽到 60min（大层上传本就耗时），
+            # 重试 6 次（docker push 支持层断点续传，已传完的层直接 Layer already exists）。
+            # 配合上面 daemon 的 max-concurrent-uploads=1（串行上传），逐层推进、不再互相抢带宽。
+            echo "Pushing ${REMOTE_IMAGE} (max 6 attempts, 60min timeout each, serial uploads)..."
             PUSH_OK=false
-            for attempt in 1 2 3 4 5; do
-              echo "::group::Push attempt ${attempt}/5"
-              if timeout 1800 docker push "${REMOTE_IMAGE}"; then
+            for attempt in 1 2 3 4 5 6; do
+              echo "::group::Push attempt ${attempt}/6"
+              if timeout 3600 docker push "${REMOTE_IMAGE}"; then
                 PUSH_OK=true
                 echo "::endgroup::"
                 break
               fi
               echo "::endgroup::"
               echo "::warning::Push attempt ${attempt} failed or timed out, retrying..."
-              sleep 15
+              sleep 20
             done
             if [ "${PUSH_OK}" = "true" ]; then
               mkdir -p /tmp/result
               echo "${REMOTE_IMAGE}" > "/tmp/result/${{ matrix.tag }}.txt"
               echo "Pushed ${REMOTE_IMAGE}"
             else
-              echo "::error::Push failed after 5 attempts: ${REMOTE_IMAGE}"
+              echo "::error::Push failed after 6 attempts: ${REMOTE_IMAGE}"
               exit 1
             fi
           else
