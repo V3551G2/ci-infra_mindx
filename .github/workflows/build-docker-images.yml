@@ -22,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set.outputs.matrix }}
+      has_targets: ${{ steps.set.outputs.has_targets }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -78,22 +79,26 @@ jobs:
                   target_dirs = sorted(changed)
               except Exception:
                   target_dirs = []
-              # 未命中任何 image 子目录（例如只改了 workflow 文件）时回退到全量
-              if not target_dirs:
-                  target_dirs = list(DIR_TAGS.keys())
+              # 未命中任何 image 子目录（例如只改了 workflow 等非 image 文件）时构建 0 个镜像，
+              # 不再回退全量（否则任何 workflow 改动都会触发所有 SDK 的全量重建）。
           else:
               # workflow_dispatch 未指定 tag：全量
               target_dirs = list(DIR_TAGS.keys())
 
           matrix = [{"tag": t, "dir": d} for d in target_dirs for t in DIR_TAGS[d]]
-          data = json.dumps(matrix)
+          # 空矩阵会使 build job 因 "Matrix vector ... does not contain any values" 报错，
+          # 故用哨兵条目占位，再由 build job 的 if(has_targets) 跳过该 job。
+          data = json.dumps(matrix) if matrix else json.dumps([{"tag": "_noop", "dir": "_none"}])
           print(f"Build matrix: {data}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"matrix={data}\n")
+              f.write(f"has_targets={'true' if matrix else 'false'}\n")
           PY
 
   build:
     needs: matrix
+    # 无镜像需要重建（如仅改 workflow / 非 image 文件）时跳过，避免空矩阵报错
+    if: ${{ needs.matrix.outputs.has_targets == 'true' }}
     permissions:
       contents: read
     strategy:
