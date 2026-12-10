@@ -95,22 +95,49 @@ RUN yum -y install make wget unzip tar xz zlib-devel bzip2 bzip2-devel openssl-d
 # 流程: 下载 gcc 源码与 gmp/mpfr/mpc/isl → configure → make → make install
 #       → 将新 libstdc++.so.6.0.29 拷入 /lib64 → 软链 /usr/bin/gcc(/g++) 指向 gcc11
 # 说明: 原 CentOS 配方未用 --disable-bootstrap，此处保持一致(全 bootstrap 兼容性最好)。
-RUN wget -q https://mirrors.huaweicloud.com/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz && \
-    tar -zxf gcc-11.2.0.tar.gz && \
-    cd gcc-11.2.0 && \
-    wget -q https://mirrors.huaweicloud.com/gnu/gmp/gmp-6.1.0.tar.bz2 && \
-    wget -q https://mirrors.huaweicloud.com/gnu/mpfr/mpfr-3.1.6.tar.bz2 && \
-    wget -q https://mirrors.huaweicloud.com/gnu/mpc/mpc-1.0.3.tar.gz && \
-    wget -q https://gcc.gnu.org/pub/gcc/infrastructure/isl-0.18.tar.bz2 && \
+# 下载健壮性(修复 run 48497215460: 镜像源瞬时失败致 wget 退出码 8):
+#   dl() 对同一文件依次尝试多个镜像, 每个镜像内 wget 自带 --tries/--timeout/--waitretry 重试;
+#   保留 -S 以在失败时打印真实 HTTP 响应头/状态码。
+RUN set -e; \
+    dl() { \
+      out="$1"; shift; \
+      for u in "$@"; do \
+        echo "=== download ${out} <- ${u}"; \
+        if wget -S --tries=3 --timeout=30 --waitretry=5 -O "${out}" "${u}"; then return 0; fi; \
+        rm -f "${out}"; echo "!!! mirror failed: ${u}"; \
+      done; \
+      echo "ERROR: all mirrors failed for ${out}" >&2; return 1; \
+    }; \
+    dl gcc-11.2.0.tar.gz \
+        https://mirrors.huaweicloud.com/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz \
+        https://mirrors.tuna.tsinghua.edu.cn/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz \
+        https://mirrors.nju.edu.cn/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz \
+        https://mirrors.ustc.edu.cn/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz; \
+    tar -zxf gcc-11.2.0.tar.gz; \
+    cd gcc-11.2.0; \
+    dl gmp-6.1.0.tar.bz2 \
+        https://mirrors.huaweicloud.com/gnu/gmp/gmp-6.1.0.tar.bz2 \
+        https://mirrors.tuna.tsinghua.edu.cn/gnu/gmp/gmp-6.1.0.tar.bz2 \
+        https://mirrors.nju.edu.cn/gnu/gmp/gmp-6.1.0.tar.bz2; \
+    dl mpfr-3.1.6.tar.bz2 \
+        https://mirrors.huaweicloud.com/gnu/mpfr/mpfr-3.1.6.tar.bz2 \
+        https://mirrors.tuna.tsinghua.edu.cn/gnu/mpfr/mpfr-3.1.6.tar.bz2; \
+    dl mpc-1.0.3.tar.gz \
+        https://mirrors.huaweicloud.com/gnu/mpc/mpc-1.0.3.tar.gz \
+        https://mirrors.tuna.tsinghua.edu.cn/gnu/mpc/mpc-1.0.3.tar.gz; \
+    dl isl-0.18.tar.bz2 \
+        https://gcc.gnu.org/pub/gcc/infrastructure/isl-0.18.tar.bz2 \
+        https://mirrors.ustc.edu.cn/gcc/infrastructure/isl-0.18.tar.bz2 \
+        https://mirrors.huaweicloud.com/gcc/infrastructure/isl-0.18.tar.bz2; \
     # 修复 download_prerequisites 中 tar 解压 owner 问题（Docker 内 root 需 --no-same-owner）
-    sed -i "246s/tar -xf \"\${ar}\"/tar --no-same-owner -xf \"\${ar}\"/" contrib/download_prerequisites && \
-    ./contrib/download_prerequisites && \
-    ./configure --enable-languages=c,c++ --disable-multilib --with-system-zlib --prefix=/usr/local/gcc11.2.0 > /dev/null && \
-    make -j $(nproc) && make -j install && cd .. && \
-    find gcc-11.2.0/ -name libstdc++.so.6.0.29 -exec cp {} /lib64/ \; && \
-    rm -rf gcc-11.2.0* && \
+    sed -i "246s/tar -xf \"\${ar}\"/tar --no-same-owner -xf \"\${ar}\"/" contrib/download_prerequisites; \
+    ./contrib/download_prerequisites; \
+    ./configure --enable-languages=c,c++ --disable-multilib --with-system-zlib --prefix=/usr/local/gcc11.2.0 > /dev/null; \
+    make -j $(nproc); make -j install; cd ..; \
+    find gcc-11.2.0/ -name libstdc++.so.6.0.29 -exec cp {} /lib64/ \;; \
+    rm -rf gcc-11.2.0*; \
     # 裁剪 gcc 安装目录内文档/插件(保留 bin/lib64/include/libexec 编译必需部分)
-    rm -rf /usr/local/gcc11.2.0/share/doc /usr/local/gcc11.2.0/share/man /usr/local/gcc11.2.0/share/info && \
+    rm -rf /usr/local/gcc11.2.0/share/doc /usr/local/gcc11.2.0/share/man /usr/local/gcc11.2.0/share/info; \
     rm -rf /usr/local/gcc11.2.0/libexec/gcc/*/*/install-tools /usr/local/gcc11.2.0/libexec/gcc/*/*/plugin
 
 ENV LD_LIBRARY_PATH=/usr/local/gcc11.2.0/lib64:$LD_LIBRARY_PATH \
@@ -131,25 +158,37 @@ RUN mv /usr/bin/gcc /usr/bin/gcc.bak && \
     ln -s /usr/local/gcc11.2.0/bin/g++ /usr/bin/c++
 
 # 3. 源码编译安装 cmake 3.22.6（下载→编译→安装→裁剪同一层）
-RUN wget -q https://cmake.org/files/v3.22/cmake-3.22.6.tar.gz && \
-    gcc -v && tar -zxf cmake-3.22.6.tar.gz && \
-    cd cmake-3.22.6 && \
-    ./bootstrap > /dev/null && make -j $(nproc) && make install && cd .. && \
-    rm -rf cmake-3.22.6* && \
+# 下载健壮性: 多源回退(首个失败自动切第二个) + wget 重试; 保留 -S。
+RUN set -e; \
+    wget -S --tries=3 --timeout=30 --waitretry=5 -O cmake-3.22.6.tar.gz \
+        https://cmake.org/files/v3.22/cmake-3.22.6.tar.gz \
+      || wget -S --tries=3 --timeout=30 --waitretry=5 -O cmake-3.22.6.tar.gz \
+        https://mirrors.huaweicloud.com/cmake/cmake-3.22.6.tar.gz; \
+    gcc -v; \
+    tar -zxf cmake-3.22.6.tar.gz; \
+    cd cmake-3.22.6; \
+    ./bootstrap > /dev/null; make -j $(nproc); make install; cd ..; \
+    rm -rf cmake-3.22.6*; \
     # 裁剪 cmake 文档/man/aclocal/emacs
     rm -rf /usr/local/share/doc /usr/local/share/man /usr/local/share/aclocal /usr/local/share/emacs
 
 # 4. 源码编译安装 python3.11.0（下载→编译→安装→裁剪同一层）
-RUN wget -q https://mirrors.huaweicloud.com/python/3.11.0/Python-3.11.0.tar.xz && \
-    gcc -v && tar -xf Python-3.11.0.tar.xz && \
-    cd Python-3.11.0 && \
-    mkdir -p build && cd build && \
-    ../configure --enable-shared --prefix=/usr/local/python3.11.0 > /dev/null && \
-    make -j $(nproc) && make install && \
-    cd ../../ && rm -rf Python-3.11.0* && \
+# 下载健壮性: 多源回退(首个失败自动切第二个) + wget 重试; 保留 -S。
+RUN set -e; \
+    wget -S --tries=3 --timeout=30 --waitretry=5 -O Python-3.11.0.tar.xz \
+        https://mirrors.huaweicloud.com/python/3.11.0/Python-3.11.0.tar.xz \
+      || wget -S --tries=3 --timeout=30 --waitretry=5 -O Python-3.11.0.tar.xz \
+        https://www.python.org/ftp/python/3.11.0/Python-3.11.0.tar.xz; \
+    gcc -v; \
+    tar -xf Python-3.11.0.tar.xz; \
+    cd Python-3.11.0; \
+    mkdir -p build; cd build; \
+    ../configure --enable-shared --prefix=/usr/local/python3.11.0 > /dev/null; \
+    make -j $(nproc); make install; \
+    cd ../../; rm -rf Python-3.11.0*; \
     # 裁剪 python 标准库测试套件/IDLE/演示
-    rm -rf /usr/local/python3.11.0/lib/python3.11/test /usr/local/python3.11.0/lib/python3.11/idlelib /usr/local/python3.11.0/lib/python3.11/turtledemo && \
-    find /usr/local/python3.11.0 -type d -name '__pycache__' -prune -exec rm -rf {} + && \
+    rm -rf /usr/local/python3.11.0/lib/python3.11/test /usr/local/python3.11.0/lib/python3.11/idlelib /usr/local/python3.11.0/lib/python3.11/turtledemo; \
+    find /usr/local/python3.11.0 -type d -name '__pycache__' -prune -exec rm -rf {} +; \
     ldconfig
 
 ENV PATH=/usr/local/python3.11.0/bin:$PATH \
