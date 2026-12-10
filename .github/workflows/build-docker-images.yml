@@ -138,6 +138,9 @@ jobs:
           fi
 
       - name: Build and push image
+        env:
+          SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
+          SWR_PASSWORD: ${{ secrets.SWR_PASSWORD }}
         run: |
           TIMESTAMP=$(date -u +%Y%m%d%H%M)
           cd image/${{ matrix.dir }}
@@ -154,22 +157,38 @@ jobs:
             echo "Pushing ${REMOTE_IMAGE} (max 6 attempts, 60min timeout each, serial uploads)..."
             PUSH_OK=false
             for attempt in 1 2 3 4 5 6; do
-              echo "::group::Push attempt ${attempt}/6"
+              echo "::group::docker push attempt ${attempt}/6"
               if timeout 3600 docker push "${REMOTE_IMAGE}"; then
                 PUSH_OK=true
                 echo "::endgroup::"
                 break
               fi
               echo "::endgroup::"
-              echo "::warning::Push attempt ${attempt} failed or timed out, retrying..."
+              echo "::warning::docker push attempt ${attempt} failed or timed out, retrying..."
               sleep 20
             done
+            # 兜底：docker push 在跨境大层上可能长时间零进展（客户端不重试），改用 skopeo 串行拷贝。
+            # skopeo 使用不同的上传实现，自带层断点续传与 --retry-times，可绕开 docker 的停滞问题。
+            if [ "${PUSH_OK}" != "true" ]; then
+              if ! command -v skopeo >/dev/null 2>&1; then
+                echo "skopeo not found, installing..."
+                sudo apt-get install -y -qq skopeo >/dev/null 2>&1 || true
+              fi
+              if command -v skopeo >/dev/null 2>&1; then
+                echo "::group::skopeo copy fallback"
+                if skopeo copy --retry-times 10 --dest-creds "${SWR_USERNAME}:${SWR_PASSWORD}" \
+                     "docker-daemon:${REMOTE_IMAGE}" "docker://${REMOTE_IMAGE}"; then
+                  PUSH_OK=true
+                fi
+                echo "::endgroup::"
+              fi
+            fi
             if [ "${PUSH_OK}" = "true" ]; then
               mkdir -p /tmp/result
               echo "${REMOTE_IMAGE}" > "/tmp/result/${{ matrix.tag }}.txt"
               echo "Pushed ${REMOTE_IMAGE}"
             else
-              echo "::error::Push failed after 6 attempts: ${REMOTE_IMAGE}"
+              echo "::error::Push failed after docker retries and skopeo fallback: ${REMOTE_IMAGE}"
               exit 1
             fi
           else
