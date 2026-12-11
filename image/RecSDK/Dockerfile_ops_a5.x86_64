@@ -134,6 +134,23 @@ RUN mv /usr/bin/gcc /usr/bin/gcc.bak && \
     ln -s /usr/local/gcc11.2.0/bin/gcc /usr/bin/cc && \
     ln -s /usr/local/gcc11.2.0/bin/g++ /usr/bin/c++
 
+# 让 AscendC/BiSheng 内核前端(bisheng, 基于 clang)使用 gcc11 的 libstdc++(C++17) 头文件与库。
+# 背景: 内核前端编译算子(*.asc/*.cce)时仍依赖宿主机 gcc 提供的 C++ 标准头/库; 本镜像 gcc11 装在
+#       非标准前缀 /usr/local/gcc11.2.0, 前端探测不到, 会回落到 CentOS7 自带 gcc 4.8.5 的
+#       /usr/include/c++/4.8.5(C++11 时代), 缺少 std::is_same_v 等 C++17 特性, 导致
+#       c310/ascend950(dav_3510) 算子内核编译失败:
+#       "no template named 'is_same_v' in namespace 'std'; did you mean 'Std::is_same_v'?"
+# 修复(参考 CANN catlass FAQ): ① 在 clang 默认探测目录(/usr/lib/gcc/<triple>/)补齐 gcc11 安装,
+#       使其探测到并优先选用 gcc11 的头/库; ② 注入 CPLUS_INCLUDE_PATH/LIBRARY_PATH/LD_LIBRARY_PATH
+#       直接指向 gcc11 的 C++ 头文件与运行库(前端会继承镜像 ENV)。
+RUN mkdir -p /usr/lib/gcc/x86_64-redhat-linux /usr/include/c++ && \
+    ln -sfn /usr/local/gcc11.2.0/lib/gcc/x86_64-redhat-linux/11.2.0 /usr/lib/gcc/x86_64-redhat-linux/11.2.0 && \
+    ln -sfn /usr/local/gcc11.2.0/include/c++/11.2.0 /usr/include/c++/11.2.0
+
+ENV CPLUS_INCLUDE_PATH=/usr/local/gcc11.2.0/include/c++/11.2.0:/usr/local/gcc11.2.0/include/c++/11.2.0/x86_64-redhat-linux \
+    LIBRARY_PATH=/usr/local/gcc11.2.0/lib/gcc/x86_64-redhat-linux/11.2.0:/usr/local/gcc11.2.0/lib64 \
+    LD_LIBRARY_PATH=/usr/local/gcc11.2.0/lib/gcc/x86_64-redhat-linux/11.2.0:$LD_LIBRARY_PATH
+
 # 3. 源码编译安装 cmake 3.22.6（下载→编译→安装→裁剪同一层）
 RUN wget -q https://cmake.org/files/v3.22/cmake-3.22.6.tar.gz && \
     gcc -v && tar -zxf cmake-3.22.6.tar.gz && \
