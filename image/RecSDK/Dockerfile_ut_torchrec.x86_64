@@ -76,11 +76,12 @@ RUN rm -f /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources && \
 # 说明: g++ 拉入 gcc 12.2(系统编译器, 支持 C++17)；
 #       zlib/libbz2/libssl/libncurses/libsqlite/readline/libgdbm/liblzma/libffi 供 python3.11 源码编译；
 #       dos2unix 供 workflow 处理 *.sh；git 供 workflow https clone 与 securec 拉取；
+#       xz-utils 提供 xz 命令(供 tar -xf *.tar.xz 解压 python 源码；Debian 12 base 默认无 xz)；
 #       perl/automake/libtool/autoconf/m4 供 autotools 构建脚本。
 RUN apt-get update && \
     apt-get -y install ca-certificates make wget unzip zlib1g-dev bzip2 libbz2-dev libssl-dev \
     libncurses5-dev libncursesw5-dev libsqlite3-dev libreadline-dev libgdbm-dev liblzma-dev \
-    libexpat1-dev libffi-dev patch dos2unix g++ automake libtool autoconf m4 perl git e2fsprogs && \
+    libexpat1-dev libffi-dev patch dos2unix xz-utils g++ automake libtool autoconf m4 perl git e2fsprogs && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
