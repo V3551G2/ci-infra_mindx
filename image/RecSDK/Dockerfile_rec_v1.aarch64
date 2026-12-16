@@ -8,10 +8,13 @@
 #     1) 仅保留 torch_rec_v1 编译所需的 3 个 venv: torch_v1_pt2.6.0 / torch_v1_pt2.7.1 / torch_v1_pt2.10.0
 #        - pt2.6.0 对应 torchrec 1.1.0 适配, 原 26.2.0 已删除, 此处按 build_torchrec_compile.sh 需要补回
 #     2) 移除 torch_rec_v2 相关 venv (torch_v2_pt2.7.1 / torch_v2_pt2.10.0) 与 triton-ascend
-#     3) 预置 v1 编译与 clangtidy 门禁依赖: libomp-devel(OpenMP, CMake required) / clang-tools-extra(clang-tidy) / ccache
+#     3) 预置 v1 编译与 clangtidy 门禁依赖: libomp-devel(OpenMP, CMake required) / clang-tools-extra(clang-tidy)
 #     4) 预置 pybind11 (torchrec_embcache 编译依赖)
 #     5) 进一步瘦身: 不安装 CANN ops 算子运行包(编译门禁不需要, 见第7节说明, 约省4~5G); 裁剪 gcc/cmake/python
 #        安装目录与 venv 内测试包/缓存; 移除 vim/openssh 等冗余 dnf 包
+#     6) 进阶瘦身: 深裁 CANN toolkit, 删除纯编译期组件 compiler/tools/python/tbe, 仅留运行期 lib64/include/
+#        bin/runtime/opp (依据: hybrids 目标为纯 C++/pybind11, 无 AscendC/TBE 编译, 见第7节)
+#     7) 移除 ccache: 全新 CI 构建无增量缓存命中, 无收益
 FROM openeuler/openeuler:22.03-lts-sp4
 WORKDIR /tmp
 
@@ -21,7 +24,7 @@ RUN sed -i 's|http://repo.openeuler.org|https://mirrors.huaweicloud.com/openeule
 
 # 1.安装系统依赖（缓存此层）
 # 注：libomp-devel 为 hybrid_torchrec/embcache 的 OpenMP 编译依赖(CMake find_package(OpenMP REQUIRED))，
-#     clang-tools-extra 提供 clang-tidy（clangtidy 门禁依赖），ccache 用于加速 C++ 增量编译。
+#     clang-tools-extra 提供 clang-tidy（clangtidy 门禁依赖）。
 # 健壮性修复：openEuler 源偶发 updateinfo 元数据下载失败("all mirrors were already tried")会中断构建。
 # 措施：1) 去掉多余的 dnf makecache；2) skip_if_unavailable=1 令元数据不可达的仓库被跳过而非报错；
 #       3) 加 retries/timeout；4) 外层失败重试循环，规避源瞬时抖动。
@@ -33,7 +36,7 @@ RUN set -e; ok=0; \
              ncurses-devel sqlite-devel openmpi-devel \
              readline-devel tk-devel gdbm-devel libdb-devel xz-devel libffi-devel \
              hdf5-devel patch pciutils findutils util-linux dos2unix gcc-c++ automake autoconf \
-             m4 perl git e2fsprogs sudo libomp-devel clang-tools-extra ccache; then ok=1; break; fi; \
+             m4 perl git e2fsprogs sudo libomp-devel clang-tools-extra; then ok=1; break; fi; \
       echo "[dnf] install failed (attempt $i), retry in 20s..."; rm -rf /var/cache/dnf; sleep 20; \
     done; \
     [ "$ok" = "1" ] || { echo "[dnf] gave up after 5 attempts"; exit 1; }; \
@@ -114,13 +117,22 @@ ENV CORE_TYPE=${CORE_TYPE}
 #      Torch + OpenMP + pybind11 + securec，无任何 ACL/CANN ops 引用；CI 打包脚本
 #      build_package.sh 的 hybrid-torchrec 分支也不打包 ops。ops 仅为运行期 NPU 算子执行所需，
 #      本编译门禁镜像不需要。如需 NPU 算子运行环境，请另行安装匹配的 ops 包。
+# 进阶深裁：hybrid_torchrec / torchrec_embcache 均为纯 C++/pybind11 扩展（CMake LANGUAGES CXX C），
+#      全程无 AscendC(.asc/.cce) 编译、无 msopgen/TBE 算子生成；toolkit 仅需运行期 lib64 供 torch_npu 加载。
+#      故删除纯编译期子目录 compiler(AscendC/bisheng 前端)/tools(msopgen/profiler/simulator)/python(te/topi)/tbe，
+#      仅保留 lib64/include/bin/runtime/opp。裁剪前/后打印各子目录体积，便于核对收益。
 RUN ARCH=$(uname -m) && \
     TOOLKIT_URL_PREFIX="https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.2.1" && \
     TOOLKIT_URL="${TOOLKIT_URL_PREFIX}/Ascend-cann-toolkit_9.2.1_linux-${ARCH}.run" && \
     wget -q "$TOOLKIT_URL" && \
     chmod +x Ascend-cann-toolkit_*.run && \
     bash Ascend-cann-toolkit_9.2.1*.run --quiet --install && \
-    rm -f Ascend-cann-*.run
+    rm -f Ascend-cann-*.run && \
+    CANN_DIR="$(readlink -f /usr/local/Ascend/ascend-toolkit/latest 2>/dev/null || echo /usr/local/Ascend/ascend-toolkit/latest)" && \
+    ( echo "==== CANN toolkit 子目录(裁剪前) ===="; du -sh "$CANN_DIR"/* 2>/dev/null || true ) && \
+    ( rm -rf "$CANN_DIR"/compiler "$CANN_DIR"/tools "$CANN_DIR"/python "$CANN_DIR"/tbe \
+             /usr/local/Ascend/compiler /usr/local/Ascend/tools /usr/local/Ascend/python /usr/local/Ascend/tbe || true ) && \
+    ( echo "==== CANN toolkit 子目录(裁剪后) ===="; du -sh "$CANN_DIR"/* 2>/dev/null || true )
 
 # 8.配置python源
 RUN mkdir -p ~/.pip && touch ~/.pip/pip.conf && \
