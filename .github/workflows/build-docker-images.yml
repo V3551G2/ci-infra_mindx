@@ -50,7 +50,7 @@ jobs:
               "MindCluster": ["mindcluster-ut-python-x86_64", "mindcluster-ut-cpp-x86_64"],
               "AgentSDK": ["agentsdk-aarch64", "agentsdk-ut-x86_64", "agentsdk-presmoke-aura-aarch64", "agentsdk-presmoke-claw-aarch64"],
               "MultimodalSDK": ["multimodalsdk-aarch64", "multimodalsdk-presmoke-aarch64"],
-              "RecSDK": ["recsdk-ut_cpp-x86_64", "recsdk-ut_torchrec-x86_64"],
+              "RecSDK": ["recsdk-ut_cpp-x86_64", "recsdk-ut_python-x86_64", "recsdk-ut_torchrec-x86_64"],
           }
 
           tag_input = os.environ.get("TAG_INPUT", "")
@@ -116,9 +116,11 @@ jobs:
           docker system prune -af
           sudo apt clean && sudo apt autoremove -y
           df -h
-          # 跨境 push 大层易停滞：把 daemon 上传并发降为 1（默认 5）。
-          # 默认 5 路大层并行上传会互相抢占细链路带宽，导致没有任何一层能在超时窗口内传完。
-          echo '{"max-concurrent-uploads": 1}' | sudo tee /etc/docker/daemon.json > /dev/null
+          # 跨境 push 大层易停滞：上传并发从 1 放宽到 3（默认 5）。
+          # 并发 1 会让首个大层独占带宽；而 docker push 只能整层上传、不能续传半层，
+          # 一旦某层超过单次超时（原 60min）即被丢弃。实测 5h45min 里有 ~4h 耗在
+          # 「每次 60min 超时、零进展」的 docker push 重试上（见下方改为 skopeo 首选）。
+          echo '{"max-concurrent-uploads": 3}' | sudo tee /etc/docker/daemon.json > /dev/null
           sudo systemctl restart docker 2>/dev/null || sudo service docker restart
           docker info | grep -i 'max-concurrent-uploads' || true
 

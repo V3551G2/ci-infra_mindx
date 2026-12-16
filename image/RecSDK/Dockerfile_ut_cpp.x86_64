@@ -109,15 +109,17 @@ RUN rm -f /etc/yum.repos.d/*.repo && \
 #       vim、net-tools、db4-devel、libpcap-devel、tk-devel、pciutils、curl、tree、zip 等)。
 #   - gcc/gcc-c++(4.8.5) 作宿主编译器(m4/diffutils 供源码编译 gmp/mpfr/mpc/isl);
 #   - zlib-devel 供 gcc `--with-system-zlib`; xz/xz-devel 供 python _lzma; libffi-devel 供 ctypes;
-#   - perl + perl-DateTime/perl-TimeDate/perl-Capture-Tiny/perl-Module-Load-Conditional(及依赖 perl-Module-Load) 供
-#     lcov 2.1(非核心模块, 在 base 源即有)。其中 Module::Load::Conditional 自 Perl 5.22 起才进入核心,
-#     CentOS7 的 Perl 5.16.3 缺失之(否则 `use Module/Load/Conditional.pm` 在 lcovutil.pm:17 编译失败);
+#   - perl + perl-DateTime/perl-TimeDate/perl-Capture-Tiny/perl-Module-Load-Conditional(及依赖 perl-Module-Load)
+#     + perl-Digest-MD5 供 lcov 2.1。这些包在 base 源即有, 但 CentOS7 把若干「Perl 核心模块」拆成独立 rpm,
+#     base perl 不含 → lcovutil.pm 的 `use` 在编译期即报 "Can't locate ...":
+#       · Module::Load::Conditional 自 Perl 5.22 起才并入核心(独立包 perl-Module-Load-Conditional);
+#       · Digest::MD5 在 CentOS7 为独立包 perl-Digest-MD5(base perl 不含该模块);
 #   - git(unzip)供门禁 clone 仓库/解压 opensource; dos2unix; openssh-clients 供 build_test.sh 的 scp;
 #   - which/findutils/util-linux/gawk 供构建脚本(which/readlink/awk)。
 RUN yum -y install make wget unzip tar xz xz-devel zlib-devel bzip2 bzip2-devel openssl-devel ncurses-devel \
     readline-devel sqlite-devel gdbm-devel libffi-devel patch m4 diffutils which findutils util-linux gawk \
     gcc gcc-c++ git perl perl-DateTime perl-TimeDate perl-Capture-Tiny perl-Module-Load perl-Module-Load-Conditional \
-    dos2unix openssh-clients && \
+    perl-Digest-MD5 dos2unix openssh-clients && \
     yum clean all && \
     rm -rf /var/cache/yum
 
