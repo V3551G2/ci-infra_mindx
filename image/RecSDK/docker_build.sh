@@ -33,6 +33,14 @@ case "$tag" in
     ARCH=x86_64
     supplement=_ops_a5
     ;;
+  recsdk-ut_python-x86_64)
+    ARCH=x86_64
+    supplement=_ut_python
+    ;;
+  recsdk-ut_cpp-x86_64)
+    ARCH=x86_64
+    supplement=_ut_cpp
+    ;;   
   *)
     echo "Unknown tag: ${tag}"
     exit 1

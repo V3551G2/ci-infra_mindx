@@ -140,24 +140,29 @@ RUN pip3 install --quiet pip==25.0.1 wheel "setuptools<70.0.0"
 #   torch_v1_pt2.7.1  → torchrec 1.2.0 (torch 2.7.1 / fbgemm_gpu 1.2.0 / fbgemm_ascend 1.2.0 / rec_cust_ops 2.7.1)
 #   torch_v1_pt2.10.0 → torchrec 1.5.0 (torch 2.10.0 / fbgemm_gpu_cpu 1.5.0 / fbgemm_ascend 1.5.0 / rec_cust_ops 2.10.0)
 # 额外预装 pybind11 供 torchrec_embcache 编译使用，避免编译期再联网安装。
+# 下载源(方案B): gitcode.com 的 release 在 GitHub runner 上会被反爬拦截(HTTP 418 -> wget 退出码 8,
+#   与 tf_v1/tf_v2 镜像内注释所述现象一致; 换 UA/加重试均无效)。故改用同版本产物在
+#   mindcluster.obs.cn-north-4.myhuaweicloud.com 的镜像源(已逐条 range-GET 核验存在 206):
+#     torch_rec_v1 / rec_cust_ops → newRecSDK/daily/version/26.2.0/20260923.9/
+#     fbgemm_ascend               → fbgemm-ascend/daily/version/26.2.0/20260928.2/
 RUN ARCH=$(uname -m) && \
     # === 1. 按架构下载 RecSDK 包 ===
     if [ "$ARCH" = "x86_64" ]; then \
-        wget -q https://gitcode.com/Ascend/RecSDK/releases/download/v26.2.0/torch_rec_v1-26.2.0-linux_x86_64.tar.gz && \
+        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/newRecSDK/daily/version/26.2.0/20260923.9/torch_rec_v1-26.2.0-linux_x86_64.tar.gz && \
         wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/fbgemm-ascend/daily/version/26.2.0/20260928.2/fbgemm_ascend-1.2.0-cp311-cp311-linux_x86_64.whl && \
         wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/fbgemm-ascend/daily/version/26.2.0/20260813.11/fbgemm_ascend-1.1.0-cp311-cp311-linux_x86_64.whl && \
-        wget -q https://gitcode.com/Ascend/RecSDK/releases/download/v26.2.0/rec_cust_ops-2.7.1-cp311-cp311-linux_x86_64.whl && \
-        wget -q https://gitcode.com/Ascend/RecSDK/releases/download/v26.2.0/rec_cust_ops-2.10.0-cp311-cp311-linux_x86_64.whl && \
+        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/newRecSDK/daily/version/26.2.0/20260923.9/rec_cust_ops-2.7.1-cp311-cp311-linux_x86_64.whl && \
+        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/newRecSDK/daily/version/26.2.0/20260923.9/rec_cust_ops-2.10.0-cp311-cp311-linux_x86_64.whl && \
         wget -q "https://files.pythonhosted.org/packages/18/31/340253f1f31f86526439daba562fcd0ff9c41ccf5eebbcdb0d8a34cc38ec/fbgemm_gpu_cpu-1.5.0-cp311-cp311-manylinux_2_28_x86_64.whl" && \
-        wget -q https://gitcode.com/Ascend/fbgemm-ascend/releases/download/v26.2.0-1.5.0/fbgemm_ascend-1.5.0-cp311-cp311-linux_x86_64.whl;  \
+        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/fbgemm-ascend/daily/version/26.2.0/20260928.2/fbgemm_ascend-1.5.0-cp311-cp311-linux_x86_64.whl;  \
     elif [ "$ARCH" = "aarch64" ]; then \
-        wget -q https://gitcode.com/Ascend/RecSDK/releases/download/v26.2.0/torch_rec_v1-26.2.0-linux_aarch64.tar.gz && \
+        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/newRecSDK/daily/version/26.2.0/20260923.9/torch_rec_v1-26.2.0-linux_aarch64.tar.gz && \
         wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/fbgemm-ascend/daily/version/26.2.0/20260928.2/fbgemm_ascend-1.2.0-cp311-cp311-linux_aarch64.whl && \
         wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/fbgemm-ascend/daily/version/26.2.0/20260813.11/fbgemm_ascend-1.1.0-cp311-cp311-linux_aarch64.whl && \
-        wget -q https://gitcode.com/Ascend/RecSDK/releases/download/v26.2.0/rec_cust_ops-2.7.1-cp311-cp311-linux_aarch64.whl && \
-        wget -q https://gitcode.com/Ascend/RecSDK/releases/download/v26.2.0/rec_cust_ops-2.10.0-cp311-cp311-linux_aarch64.whl && \
+        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/newRecSDK/daily/version/26.2.0/20260923.9/rec_cust_ops-2.7.1-cp311-cp311-linux_aarch64.whl && \
+        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/newRecSDK/daily/version/26.2.0/20260923.9/rec_cust_ops-2.10.0-cp311-cp311-linux_aarch64.whl && \
         wget -q "https://files.pythonhosted.org/packages/7b/eb/0e0dc3fb34ea751c709c429f453194d9a94c71d9e316becc6027a277328c/fbgemm_gpu_cpu-1.5.0-cp311-cp311-manylinux_2_28_aarch64.whl" && \
-        wget -q https://gitcode.com/Ascend/fbgemm-ascend/releases/download/v26.2.0-1.5.0/fbgemm_ascend-1.5.0-cp311-cp311-linux_aarch64.whl; \
+        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/fbgemm-ascend/daily/version/26.2.0/20260928.2/fbgemm_ascend-1.5.0-cp311-cp311-linux_aarch64.whl; \
     else \
         echo "Error: Unsupported architecture '$ARCH'. Only x86_64 and aarch64 are supported." && exit 1; \
     fi && \

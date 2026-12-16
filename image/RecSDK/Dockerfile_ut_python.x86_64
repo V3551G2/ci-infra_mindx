@@ -1,0 +1,360 @@
+# RecSDK Python UT 门禁任务镜像 (UT_Python_common & UT_Python_tf1, 见 .gitcode/workflows/.ut_python_common.yml / .ut_python_tf1.yml)
+# 目标架构: x86_64
+# 基础 OS: CentOS 7.6.1810
+#
+# base 依据 (严格沿用原始镜像):
+#   原始镜像 swr.cn-north-4.myhuaweicloud.com/ascend-mindx/mindxrec_x86:mxrec_device_7 的 docker history
+#   显示其 base 为 CentOS 7.6.1810 (顶层 LABEL org.label-schema.build-date=20181204 即 centos:7.6.1810，
+#   且使用 yum/centos-release-scl/devtoolset-7、/usr/lib64/openmpi)。26.2.0 的 TF 模板虽仅有
+#   openEuler22.03 与 ubuntu20.04 两版，但本镜像严格保持 CentOS 基线，故 base 取 centos:7.6.1810，
+#   与原始镜像的 OS 保持一致。CentOS 7 已 EOL，官方 mirror.centos.org 失效，yum 源改用华为云 centos-vault 7.6.1810
+#   (与同仓 Dockerfile_ops_a5.x86_64 一致)。
+#
+# 来源与裁剪说明:
+#   基准文件: docker/Dockerfile.26.2.0-cann9.2.1-ubuntu20.04-py3.7-tf (26.2.0 软件栈基线:
+#             源码编译 gcc 11.2.0 / cmake 3.22.6 / python3.7.5 / HDF5 1.10.5+h5py 3.1.0 /
+#             openmpi 4.1.5 / CANN 9.2.1 toolkit / tf1_env(TF1.15)+tf2_env(TF2.6.5) 两个 venv)
+#   原则: 先定位任务执行入口 (.ut_python_common.yml / .ut_python_tf1.yml)，再结合源码/构建脚本识别真正的
+#        依赖后裁剪。两个 workflow 均 runs-on self-hosted(x86)，container=本镜像，options: --user root。
+#     1) 入口实际执行的 compile 步骤:
+#          UT_Python_common:
+#            source /usr/local/Ascend/ascend-toolkit/set_env.sh
+#            source /usr/local/Ascend/tfplugin/set_env.sh
+#            cd <repo> && python3.7 setup.py            # 根 setup.py 依次跑 setup_tf1.py + setup_tf2.py
+#            cd build/mindxsdk-mxrec/tf1_whl && pip3 install mx_rec-*-py3-none-linux_x86_64.whl
+#            cd training/common/python/tests && dos2unix *.sh && chmod +x * && bash run_python_dt.sh
+#          UT_Python_tf1:
+#            source .../ascend-toolkit/set_env.sh
+#            source .../tfplugin/set_env.sh
+#            cd training/tf_rec_v1/python/tests && dos2unix *.sh && chmod +x * && bash run_python_dt.sh
+#     2) 根 setup.py 同时构建 tf1 与 tf2 两套 wheel: setup_tf1.py -> build/build_tf1.sh(读 tf1_env)、
+#        setup_tf2.py -> build/build_tf2.sh(读 tf2_env)。二者以 /opt/buildtools/tf{1,2}_env/bin/activate
+#        获取 TF 路径(tf1=.../tensorflow_core, tf2=.../tensorflow)，故 tf1_env、tf2_env 两个 venv 均须保留。
+#     3) 两处 run_python_dt.sh 均由【系统 python3.7 的 pytest】直接运行测试(不激活 venv)，测试源码直接
+#        import tensorflow(TF1 API, 如 tensorflow.python.estimator.estimator.WarmStartSettings)，故【系统
+#        python3.7 必须可 import tensorflow 1.15】；同时测试经 mx_rec/rec_sdk_common 间接依赖
+#          pandas (graph/slicers.py:21 import pandas)、
+#          six    (saver/warm_start.py:19 import six)、
+#          mpi4py (saver/patch.py:50 from mpi4py import MPI；mx_rec/__init__.py 导入 patch → import mx_rec 即需要)、
+#        run_python_dt.sh 使用的 pytest 参数(--cov/--cov-report/--junit-xml/--html/--self-contained-html) 需
+#          pytest + pytest-cov + pytest-html + coverage。
+#     4) 门禁仅编译 C++ 动态库 (common / AccCTR / cust_op-framework-tf_plugin / tf_rec_v1)，
+#        CMake 仅链接 CANN toolkit 运行时/工具链库与 Ascend HDK 驱动用户态库(drvdsmi_host/error_manager 等)，
+#        源码无 AscendC/custom_opp 算子编译，故【不安装 Ascend-cann-*-ops 算子包】(约省 4~5G；
+#        原始 mxrec_device_7 亦仅装 toolkit 而未装 ops)。
+#     5) cust_op/framework/tf_plugin 的 CMake 在 tf1/tf2 模式下 link_directories 指向
+#        ${PYTHON_PATH}/lib/python3.7/site-packages/npu_bridge(或 npu_device/compat/v1)，故系统级 pip3.7
+#        安装 npu_bridge/npu_device。26.2.0 模板本身即以 pip npu 包取代 Ascend-cann-tfplugin(未装 tfplugin)；
+#        但两 workflow 在 set -e 下仍会 source /usr/local/Ascend/tfplugin/set_env.sh，故下方(第9.1步)加
+#        防御式兼容垫片(把 tfplugin/latest/python/site-packages 指到系统 site-packages)，令旧门禁零改动可用。
+#     6) 内置 gitcode 依赖 wheel(npu_bridge/npu_device, x86_64)：gitcode release 在 GitHub runner 上返回
+#        HTTP 418(反爬/出口封锁)，改用随构建上下文内置；文件位于 image/RecSDK/wheels/。
+#     7) 三方依赖 (pybind11 / securec / emock / googletest / release-1.8.1) 由 workflow prepare_dependency
+#        运行期下载到 ${ATOMGIT_WORKSPACE}/opensource(= <repo>/../opensource)，镜像无需预置。
+#     8) 裁剪(相对原始 CentOS 配方): ucx(openmpi 编译不再 --with-ucx；UT 不跑多机 RDMA)、
+#        tf_rec_v1 预装包(门禁自身从源码构建)、horovod/tf_slim/funcsigs/scipy/scikit-learn/easydict/grpcio/requests
+#        等训练/推理期依赖(mx_rec 与 tf_rec_v1 源码未引用)、devtoolset-7/centos-release-scl、
+#        openmpi-devel/hdf5-devel(openmpi 与 hdf5 均源码编译)、vim/lcov/libpcap-devel/openssh-server 等
+#        非编译必需包，以及 gcc/cmake/python 安装目录内的文档/测试/缓存。
+FROM centos:7.6.1810
+WORKDIR /tmp
+
+# 0. 替换 yum 源为华为云 centos-vault 7.6.1810（CentOS 7 已 EOL，官方源失效）
+RUN rm -f /etc/yum.repos.d/*.repo && \
+    printf '%s\n' \
+      '[base]' \
+      'name=CentOS-7.6.1810 - Base' \
+      'baseurl=https://mirrors.huaweicloud.com/centos-vault/7.6.1810/os/$basearch/' \
+      'gpgcheck=1' \
+      'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7' \
+      'enabled=1' \
+      '' \
+      '[updates]' \
+      'name=CentOS-7.6.1810 - Updates' \
+      'baseurl=https://mirrors.huaweicloud.com/centos-vault/7.6.1810/updates/$basearch/' \
+      'gpgcheck=1' \
+      'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7' \
+      'enabled=1' \
+      '' \
+      '[extras]' \
+      'name=CentOS-7.6.1810 - Extras' \
+      'baseurl=https://mirrors.huaweicloud.com/centos-vault/7.6.1810/extras/$basearch/' \
+      'gpgcheck=1' \
+      'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7' \
+      'enabled=1' \
+      '' \
+      '[centosplus]' \
+      'name=CentOS-7.6.1810 - Plus' \
+      'baseurl=https://mirrors.huaweicloud.com/centos-vault/7.6.1810/centosplus/$basearch/' \
+      'gpgcheck=1' \
+      'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7' \
+      'enabled=0' \
+      > /etc/yum.repos.d/CentOS-Base.repo && \
+    yum makecache
+
+# 1. 安装编译环境
+# 说明: 去掉原 CentOS 配方中门禁不需要的运行期/双机训练包(openmpi-devel、hdf5-devel、devtoolset/scl、
+#       openssh-*、vim、lcov、libpcap-devel 等)。zlib-devel 供 gcc `--with-system-zlib`；
+#       bzip2/xz/tar 供解压 gcc 前置依赖；gcc-c++(4.8.5) 作宿主编译器(其 binutils/as/ld 供 gcc11 使用)；
+#       git 供 workflow https clone；dos2unix 供 workflow 处理 *.sh；
+#       readline/sqlite/gdbm/libffi/ncurses/openssl-devel 供 python3.7.5 编译；
+#       which/findutils/util-linux/gawk 供构建脚本(which python3.7 / find / readlink / awk)。
+RUN yum -y install make wget unzip tar xz zlib-devel bzip2 bzip2-devel openssl-devel ncurses-devel \
+    readline-devel sqlite-devel gdbm-devel libffi-devel patch which findutils util-linux gawk \
+    gcc-c++ git dos2unix net-tools sudo && \
+    yum clean all && \
+    rm -rf /var/cache/yum
+
+# 1.1 内置 Ascend HDK 驱动用户态文件（头文件 + lib64），供 training/common 编译/链接使用
+# 依据: training/common/src/core/common_func/common_func.cpp #include <dsmi_common_interface.h>，
+#       core/CMakeLists.txt include ${ASCEND_DRIVER_PATH}/include（默认 /usr/local/Ascend/driver/include）
+#       并链接 lib64/driver 下的 drvdsmi_host/error_manager 等库；该头文件和库由 Ascend HDK npu-driver
+#       用户态包提供，CANN toolkit 不含 (缺失会报 dsmi_common_interface.h: No such file or directory)。
+#       x86 CPU runner 不挂载宿主 NPU 驱动，故在镜像内以 --noexec --extract 解包驱动用户态文件
+#       (与同仓 Dockerfile_rec_v2.x86_64 / Dockerfile_ops_a5.x86_64 的做法一致)。
+RUN wget -q --no-check-certificate -O /tmp/hdk.run \
+        "https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/Ascend%20HDK/Ascend%20HDK%2025.3.RC1/Ascend-hdk-310p-npu-driver_25.3.rc1_linux-x86-64.run" && \
+    mkdir -p /usr/local/Ascend && \
+    echo y | bash /tmp/hdk.run --noexec --extract=/usr/local/Ascend/ && \
+    rm -f /tmp/hdk.run && \
+    chmod -R 755 /usr/local/Ascend/driver/lib64 && \
+    ls -l /usr/local/Ascend/driver/include/dsmi_common_interface.h
+
+# 2.源码编译安装 gcc 11.2.0（宿主 gcc 4.8.5 全 bootstrap；下载→编译→安装→设为系统默认→裁剪，全部同一层）
+# 流程: 下载 gcc 源码与 gmp/mpfr/mpc/isl → configure → make → make install
+#       → 将新 libstdc++.so.6.0.29 拷入 /lib64 → 裁剪文档/插件
+RUN wget -q https://mirrors.huaweicloud.com/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz && \
+    tar -zxf gcc-11.2.0.tar.gz && \
+    cd gcc-11.2.0 && \
+    # 下载 gcc 编译所需的 4 个数学依赖库
+    wget -q https://mirrors.huaweicloud.com/gnu/gmp/gmp-6.1.0.tar.bz2 && \
+    wget -q https://mirrors.huaweicloud.com/gnu/mpfr/mpfr-3.1.6.tar.bz2 && \
+    wget -q https://mirrors.huaweicloud.com/gnu/mpc/mpc-1.0.3.tar.gz && \
+    wget -q https://gcc.gnu.org/pub/gcc/infrastructure/isl-0.18.tar.bz2 && \
+    # 修复 download_prerequisites 中 tar 解压 owner 问题（Docker 内 root 需 --no-same-owner）
+    sed -i "246s/tar -xf \"\${ar}\"/tar --no-same-owner -xf \"\${ar}\"/" contrib/download_prerequisites && \
+    ./contrib/download_prerequisites && \
+    ./configure --enable-languages=c,c++ --disable-multilib --with-system-zlib --prefix=/usr/local/gcc11.2.0 > /dev/null && \
+    make -j $(nproc) && make -j install && cd .. && \
+    # 将新版 libstdc++.so.6.0.29 复制到系统库目录，确保后续编译的程序能链接到新版 C++ 标准库
+    find /tmp/gcc-11.2.0/ -name libstdc++.so.6.0.29 -exec cp {} /lib64/ \; && \
+    rm -rf /tmp/gcc-11.2.0* && \
+    # 裁剪 gcc 安装目录内文档/插件(保留 bin/lib64/include/libexec 编译必需部分)
+    rm -rf /usr/local/gcc11.2.0/share/doc /usr/local/gcc11.2.0/share/man /usr/local/gcc11.2.0/share/info && \
+    rm -rf /usr/local/gcc11.2.0/libexec/gcc/*/*/install-tools /usr/local/gcc11.2.0/libexec/gcc/*/*/plugin
+
+ENV LD_LIBRARY_PATH=/usr/local/gcc11.2.0/lib64:$LD_LIBRARY_PATH \
+    PATH=/usr/local/gcc11.2.0/bin:$PATH
+
+# 将 gcc11 设为系统默认编译器（供 CMake 与构建脚本使用）
+# 说明: 仅改 gcc/g++ 不够——CentOS7 自带 gcc-c++(4.8.5) 的 /usr/bin/c++ 是实体，
+#       CMake 按默认规则探测 PATH 中的 cc/c++，若其仍为 4.8.5 会因不支持 C++17
+#       (__has_include / [[maybe_unused]] / std::is_same_v 等)导致 common/tf_plugin/tf_rec_v1 编译失败，
+#       故 cc/c++ 一并指向 gcc11。
+RUN mv /usr/bin/gcc /usr/bin/gcc.bak && \
+    mv /usr/bin/g++ /usr/bin/g++.bak && \
+    rm -f /usr/bin/cc /usr/bin/c++ && \
+    ln -s /usr/local/gcc11.2.0/bin/gcc /usr/bin/gcc && \
+    ln -s /usr/local/gcc11.2.0/bin/g++ /usr/bin/g++ && \
+    ln -s /usr/local/gcc11.2.0/bin/gcc /usr/bin/cc && \
+    ln -s /usr/local/gcc11.2.0/bin/g++ /usr/bin/c++
+
+# 3. 源码编译安装 cmake 3.22.6（下载→编译→安装→裁剪同一层；common/src/CMakeLists.txt 要求 cmake>=3.20）
+RUN wget -q https://cmake.org/files/v3.22/cmake-3.22.6.tar.gz && \
+    gcc -v && tar -zxf cmake-3.22.6.tar.gz && \
+    cd cmake-3.22.6 && \
+    ./bootstrap > /dev/null && make -j $(nproc) && make install && cd .. && \
+    rm -rf cmake-3.22.6* && \
+    # 裁剪 cmake 文档/man/aclocal/emacs
+    rm -rf /usr/local/share/doc /usr/local/share/man /usr/local/share/aclocal /usr/local/share/emacs
+
+# 4. 源码编译安装 python3.7.5（下载→编译→安装→裁剪同一层，使用系统 openssl）
+RUN wget -q https://mirrors.huaweicloud.com/python/3.7.5/Python-3.7.5.tar.xz && \
+    gcc -v && tar -xf /tmp/Python-3.7.5.tar.xz && \
+    cd Python-3.7.5 && \
+    mkdir -p build && cd build && \
+    ../configure --enable-shared --prefix=/usr/local/python3.7.5 > /dev/null && \
+    make -j $(nproc) && make install && \
+    rm -rf /tmp/Python-3.7.5* && \
+    # 裁剪 python 标准库测试套件/IDLE/演示（保留 ensurepip，venv 创建依赖它）
+    rm -rf /usr/local/python3.7.5/lib/python3.7/test /usr/local/python3.7.5/lib/python3.7/idlelib /usr/local/python3.7.5/lib/python3.7/turtledemo && \
+    find /usr/local/python3.7.5 -type d -name '__pycache__' -prune -exec rm -rf {} + && \
+    ldconfig
+
+ENV PATH=/usr/local/python3.7.5/bin:$PATH \
+    LD_LIBRARY_PATH=/usr/local/python3.7.5/lib:$LD_LIBRARY_PATH
+
+# 兜底：写入 /etc/profile.d，确保登录 shell 场景 LD_LIBRARY_PATH 不丢失（非登录进程走镜像 ENV）
+RUN echo 'export LD_LIBRARY_PATH=/usr/local/python3.7.5/lib:$LD_LIBRARY_PATH' > /etc/profile.d/python375.sh
+
+# 不覆盖 /usr/bin/python（CentOS 的 python2，yum/系统工具依赖它）；仅补齐系统不存在的 python3/pip3 简写
+RUN ln -sf /usr/local/python3.7.5/bin/python3 /usr/bin/python3 && \
+    ln -sf /usr/local/python3.7.5/bin/pip3 /usr/bin/pip3
+
+# 配置 pip 源（华为云）
+RUN mkdir -p ~/.pip && \
+    printf '%s\n' \
+      '[global]' \
+      'index-url=https://repo.huaweicloud.com/repository/pypi/simple/' \
+      'trusted-host=repo.huaweicloud.com' \
+      'timeout=600' \
+      'retries=10' \
+      > ~/.pip/pip.conf
+
+# 5.安装 hdf5 和 h5py（下载→编译→清理在同一层）
+# TF1.15/tf_rec_v1 依赖 h5py；h5py 需针对 hdf5-1.10.5 源码编译
+RUN wget -q https://support.hdfgroup.org/ftp/HDF5/releases/hdf5-1.10/hdf5-1.10.5/src/hdf5-1.10.5.tar.gz && \
+    tar -zxf hdf5-1.10.5.tar.gz && \
+    cd hdf5-1.10.5 && \
+    ./configure --prefix=/usr/local/hdf5 --enable-shared --enable-hl > /dev/null && \
+    make -j $(nproc) && make install && cd .. && rm -rf hdf5-1.10.5*
+
+RUN echo "/usr/local/hdf5/lib" > /etc/ld.so.conf.d/hdf5.conf && ldconfig
+ENV HDF5_DIR=/usr/local/hdf5 \
+PATH=/usr/local/hdf5/bin:$PATH
+
+ENV CPATH=/usr/local/hdf5/include/:/usr/local/hdf5/lib/
+ENV LD_LIBRARY_PATH=/usr/local/hdf5/lib/:$LD_LIBRARY_PATH
+
+# CentOS x86_64 的系统库目录为 /usr/lib64 (对照 ubuntu 的 /usr/lib/x86_64-linux-gnu)
+RUN mkdir -p /usr/lib64 && \
+    ln -sf /usr/local/hdf5/lib/libhdf5.so /usr/lib64/libhdf5.so && \
+    ln -sf /usr/local/hdf5/lib/libhdf5_hl.so /usr/lib64/libhdf5_hl.so
+
+# 编译安装 h5py（下载→编译→清理在同一层）
+RUN wget -q https://github.com/h5py/h5py/archive/refs/tags/3.1.0.zip -O h5py-3.1.0.zip && \
+    mkdir -p /tmp/wheels && \
+    pip3.7 install --quiet -U pip && \
+    pip3.7 install --quiet "Cython<3" wheel && \
+    unzip h5py-3.1.0.zip && \
+    cd h5py-3.1.0 && \
+    HDF5_DIR=/usr/local/hdf5 python3.7 setup.py bdist_wheel -v && \
+    cp dist/*.whl /tmp/wheels/ && \
+    pip3.7 install --quiet /tmp/wheels/h5py-3.1.0-*.whl -v && \
+    cd .. && rm -rf h5py-3.1.0*
+
+# 6.编译安装 openmpi（源码编译到固定前缀 /usr/local/openmpi，保证 mpicc/mpicxx 路径确定；
+#    common/src/build.sh、CMakeLists(find_package(MPI REQUIRED))、tf1/tf2 编译均依赖 openmpi）
+#    已裁剪 ucx：UT 门禁不跑多机 RDMA，无需 --with-ucx。
+RUN wget -q https://download.open-mpi.org/release/open-mpi/v4.1/openmpi-4.1.5.tar.gz && \
+    gcc -v && tar -zxf openmpi-4.1.5.tar.gz && \
+    cd openmpi-4.1.5 && \
+    ./configure --enable-orterun-prefix-by-default --prefix=/usr/local/openmpi CFLAGS="-fPIC" CXXFLAGS="-fPIC" > /dev/null && \
+    make -j $(nproc) && make install && cd .. && \
+    rm -rf openmpi-4.1.5*
+
+# 6.1 将openmpi的库路径永久加入系统动态链接器缓存
+RUN echo "/usr/local/openmpi/lib" > /etc/ld.so.conf.d/openmpi.conf && ldconfig
+
+ENV LD_LIBRARY_PATH=/usr/local/openmpi/lib:$LD_LIBRARY_PATH \
+    PATH=/usr/local/openmpi/bin:$PATH
+
+# 7.设置驱动路径环境变量
+ARG ASCEND_BASE=/usr/local/Ascend
+ENV LD_LIBRARY_PATH=$ASCEND_BASE/driver/lib64:$ASCEND_BASE/driver/lib64/common:$ASCEND_BASE/driver/lib64/driver:$LD_LIBRARY_PATH
+
+# 7.1 定义目标核心类型 (a2/a3/a5)，构建时可通过 --build-arg CORE_TYPE 指定。
+#     注: 本镜像已裁剪 ops 算子包，CORE_TYPE 仅用于 tag/元信息一致性，不再影响安装内容。
+ARG CORE_TYPE=a2
+ENV CORE_TYPE=${CORE_TYPE}
+
+# 8.下载并安装 CANN toolkit（同一层完成下载→安装→清理）
+# 已裁剪: 不安装 Ascend-cann-*-ops 算子包。依据见文件头 (源码无 aclnnop/AscendC 算子编译)。
+# 门禁硬编码 source /usr/local/Ascend/ascend-toolkit/set_env.sh，即 CANN 默认安装路径，无需额外软链。
+RUN ARCH=$(uname -m) && \
+    TOOLKIT_URL_PREFIX="https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.2.1" && \
+    TOOLKIT_URL="${TOOLKIT_URL_PREFIX}/Ascend-cann-toolkit_9.2.1_linux-${ARCH}.run" && \
+    wget -q "$TOOLKIT_URL" && \
+    chmod +x Ascend-cann-toolkit_*.run && \
+    bash Ascend-cann-toolkit_9.2.1*.run --quiet --install && \
+    rm -f Ascend-cann-*.run && \
+    ls -l /usr/local/Ascend/ascend-toolkit/set_env.sh
+
+# 8.1 内置 gitcode 依赖 wheel（npu_bridge / npu_device, x86_64）
+#   背景: gitcode.com/cann/tensorflow 的 release 下载在 GitHub runner 上返回 HTTP 418
+#        （反爬/出口封锁；本地与中国出口访问正常）。换浏览器 UA、加重试均无效——418 是确定性的 HTTP 状态码拦截。
+#   方案: 将该 release 的 x86_64 版原文件随构建上下文内置，运行期不再访问 gitcode。
+#        文件位于 image/RecSDK/wheels/（构建上下文 = image/RecSDK，见 .github/workflows/build-docker-images.yml）。
+#   来源: https://gitcode.com/cann/tensorflow/releases/download/tfa_v0.0.48_9.0.0/
+#         npu_bridge-1.15.0-py3-none-manylinux2014_x86_64.whl
+#         npu_device-2.6.5-py3-none-manylinux2014_x86_64.whl
+COPY wheels/npu_bridge-1.15.0-py3-none-manylinux2014_x86_64.whl \
+    wheels/npu_device-2.6.5-py3-none-manylinux2014_x86_64.whl \
+    /tmp/wheels/
+
+# 9.下载 TF 包(走 OBS) → 创建 tf1_env/tf2_env → 安装 → 清理（全部在同一层，避免中间层占用空间）
+#   说明:
+#     - tf1_env: TF1.15.0(tensorflow_core) + npu_bridge，对应 build_tf1.sh 的 tf1_path。
+#     - tf2_env: TF2.6.5(tensorflow)    + npu_device，对应 build_tf2.sh 的 tf2_path。
+#       (根 setup.py 同时构建 tf1/tf2 两套 wheel，故两个 venv 均保留；UT_Python_tf1 仅用 tf1_env。)
+#     - 系统 python3.7: 安装 TF1.15.0 + npu_bridge/npu_device，供 run_python_dt.sh 的系统 pytest 直接
+#       import tensorflow 及 mx_rec/rec_sdk_common 使用 (pandas/six/mpi4py)。
+#     - protobuf 必须显式 pin: TF1.15 仅约束 >=3.6.1，py3.7 下不 pin 会被装成 4.x 导致 import tensorflow 失败；
+#       TF2.6.5 约束 >=3.9.2,<3.20，故 tf2_env 用 3.19.6、tf1_env 与系统用 3.20.3。
+RUN wget -q https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/MindX/OpenSource/python/packages/tensorflow-1.15.0-cp37-cp37m-manylinux2010_x86_64.whl && \
+    wget -q https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/MindX/OpenSource/python/packages/tensorflow-2.6.5-cp37-cp37m-manylinux2010_x86_64.whl && \
+    # === 1. 创建 tf1_env (TF1.15 + npu_bridge) ===
+    export CC=/usr/local/openmpi/bin/mpicc && \
+    export CXX=/usr/local/openmpi/bin/mpicxx && \
+    python3.7 -m venv /opt/buildtools/tf1_env && \
+    /opt/buildtools/tf1_env/bin/pip install --quiet -U pip && \
+    /opt/buildtools/tf1_env/bin/pip install --quiet /tmp/wheels/h5py-3.1.0-*.whl && \
+    /opt/buildtools/tf1_env/bin/pip install --quiet tensorflow-1.15.0-cp37-cp37m-manylinux2010_x86_64.whl && \
+    /opt/buildtools/tf1_env/bin/pip install --quiet /tmp/wheels/npu_bridge-1.15.0-py3-none-manylinux2014_x86_64.whl && \
+    /opt/buildtools/tf1_env/bin/pip install --quiet mpi4py protobuf==3.20.3 && \
+    # === 2. 创建 tf2_env (TF2.6.5 + npu_device) ===
+    python3.7 -m venv /opt/buildtools/tf2_env && \
+    /opt/buildtools/tf2_env/bin/pip install --quiet -U pip && \
+    /opt/buildtools/tf2_env/bin/pip install --quiet /tmp/wheels/h5py-3.1.0-*.whl && \
+    /opt/buildtools/tf2_env/bin/pip install --quiet tensorflow-2.6.5-cp37-cp37m-manylinux2010_x86_64.whl && \
+    /opt/buildtools/tf2_env/bin/pip install --quiet /tmp/wheels/npu_device-2.6.5-py3-none-manylinux2014_x86_64.whl && \
+    /opt/buildtools/tf2_env/bin/pip install --quiet mpi4py protobuf==3.19.6 && \
+    # === 3. 系统 pip 安装(供系统 pytest 运行 UT 与 tf_plugin CMake 链接使用) ===
+    pip3.7 install --quiet -U pip && \
+    pip3.7 install --quiet wheel setuptools packaging pybind11 && \
+    pip3.7 install --quiet /tmp/wheels/h5py-3.1.0-*.whl && \
+    pip3.7 install --quiet tensorflow-1.15.0-cp37-cp37m-manylinux2010_x86_64.whl && \
+    pip3.7 install --quiet /tmp/wheels/npu_bridge-1.15.0-py3-none-manylinux2014_x86_64.whl && \
+    pip3.7 install --quiet /tmp/wheels/npu_device-2.6.5-py3-none-manylinux2014_x86_64.whl && \
+    # python3.7 setup.py 需要 packaging；测试经 mx_rec/rec_sdk_common 需要 pandas/six/mpi4py
+    # 注: numpy 不在此显式安装——TF1.15 约束 numpy<1.19，由 TF 包与 h5py/pandas 的依赖解析出兼容版本；
+    #     若此处再裸装 numpy 会升到 1.21 触发 TF1.15 import 失败(由本层末尾的 import 断言兜底)。
+    pip3.7 install --quiet pandas six mpi4py && \
+    pip3.7 install --quiet "protobuf==3.20.3" && \
+    # UT 运行器 run_python_dt.sh 依赖 pytest(--cov/--html/--junit-xml) 与 coverage
+    pip3.7 install --quiet "pytest==7.1.1" "pytest-cov==4.1.0" pytest-html coverage && \
+    # === 4. 清理pip缓存、venv内__pycache__与所有下载的临时文件 ===
+    rm -rf /root/.cache/pip && \
+    find /opt/buildtools -type d -name '__pycache__' -prune -exec rm -rf {} + && \
+    rm -rf /tmp/*
+
+# 9.1 tfplugin 兼容垫片
+#   背景: 26.2.0 模板以 pip npu_bridge/npu_device 取代 Ascend-cann-tfplugin，但两个 UT workflow 在 set -e
+#        下仍会 source /usr/local/Ascend/tfplugin/set_env.sh（文件缺失会使整步失败）。
+#   方案: 建 /usr/local/Ascend/tfplugin/latest/python/site-packages 指向系统 site-packages（令 tf_plugin
+#        CMake 的 ${ASCEND_PATH}/../../tfplugin/.../npu_bridge 链接路径与 ${PYTHON_PATH}/... 结果一致），
+#        并写一个最小 set_env.sh（真实 npu 加载走已安装的 pip 包，此处仅保证 source 成功且路径合理）。
+RUN mkdir -p /usr/local/Ascend/tfplugin/latest/python && \
+    ln -sfn /usr/local/python3.7.5/lib/python3.7/site-packages /usr/local/Ascend/tfplugin/latest/python/site-packages && \
+    { echo '#!/bin/bash'; \
+      echo '# tfplugin 兼容垫片: 真实 npu_bridge/npu_device 由系统 pip 包提供，此处仅补齐路径与变量。'; \
+      echo 'TFPLUGIN_BASE=/usr/local/Ascend/tfplugin/latest'; \
+      echo 'export TFPLUGIN_PATH=$TFPLUGIN_BASE'; \
+      echo 'export PYTHONPATH=$TFPLUGIN_BASE/python/site-packages:$PYTHONPATH'; \
+      echo 'export LD_LIBRARY_PATH=$TFPLUGIN_BASE/lib:$LD_LIBRARY_PATH'; \
+    } > /usr/local/Ascend/tfplugin/set_env.sh && \
+    . /usr/local/Ascend/tfplugin/set_env.sh && \
+    python3.7 -c "import numpy, pandas, tensorflow as tf; print('tf', tf.__version__)" && \
+    ls -l /usr/local/Ascend/tfplugin/set_env.sh
+
+WORKDIR /home
+
+# 设置脚本所需变量值
+ENV ASCEND_SOFTWARE_NAME="RecSDK"
+ENV ASCEND_SOFTWARE_VERSION="26.2.0"
+
+COPY scripts/banner.sh /usr/local/bin/banner.sh
+RUN chmod +x /usr/local/bin/banner.sh
+
+ENTRYPOINT ["/usr/local/bin/banner.sh"]
+CMD ["/bin/bash"]

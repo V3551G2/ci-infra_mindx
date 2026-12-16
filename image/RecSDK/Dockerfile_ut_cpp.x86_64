@@ -1,0 +1,362 @@
+# RecSDK C++ UT 门禁任务镜像 (UT_AccCTR & UT_Cpp_tf1, 见 .gitcode/workflows/.ut_AccCTR.yml / .ut_cpp_tf1.yml)
+# 目标架构: x86_64
+# 基础 OS:  CentOS 7.6.1810
+#
+# base 依据:
+#   原始镜像 swr.cn-north-4.myhuaweicloud.com/ascend-mindx/mindxrec_x86:mxrec_device_9_dt 的 docker history
+#   末层为 CentOS Base Image(LABEL org.label-schema.build-date=20181204, 即 centos:7.6.1810),
+#   且全程使用 yum/devtoolset-7、/usr/lib64/openmpi 等 CentOS 约定。为“base 与原镜像一致”, 本镜像沿用 centos:7.6.1810。
+#   (UT_Cpp_tf1 使用的 ..._mxrec_device_9_dt_noproxy 与 UT_AccCTR 镜像无本质区别, 仅删除了镜像内误配的 HTTP_PROXY 代理;
+#    该代理为无意引入且两个任务都不需要, 故本镜像【不保留任何 HTTP_PROXY 代理配置】。)
+#
+# 来源与裁剪说明:
+#   基准文件: docker/Dockerfile.26.2.0-cann9.2.1-ubuntu20.04-py3.7-tf (26.2.0 软件栈基线:
+#             gcc 11.2.0 / cmake 3.22.6 / python3.7.5 / CANN 9.2.1 toolkit)。
+#   CentOS 骨架复用同仓 image/RecSDK/Dockerfile_addon.x86_64(CentOS 专有写法: 华为云 centos-vault yum 源、
+#   gcc11 源码编译与 dl() 多镜像回退、软链 /usr/bin/{cc,c++}→gcc11)。
+#   原则: 先在 yml 找任务入口, 再读源码/构建脚本识别“真正的依赖”, 然后裁剪。
+#
+#   1) 任务入口 (两 workflow 的 JOB_compile, container=本镜像, options=--user root, runs-on self-hosted x86 cpu=32):
+#        UT_AccCTR  : source /usr/local/Ascend/{ascend-toolkit,tfplugin}/set_env.sh
+#                     cd training/tf_rec_v1/src/AccCTR && dos2unix *.sh && chmod +x * && bash build.sh ut
+#                     cd build && bash build_test.sh ut            # gtest 跑 UT_AccCTR 并生成 lcov 覆盖报告
+#        UT_Cpp_tf1 : source /usr/local/Ascend/{ascend-toolkit,tfplugin}/set_env.sh
+#                     cd training/tf_rec_v1/src && dos2unix *.sh && chmod +x * && bash test_ut.sh tf1
+#                     (test_ut.sh 内部编译 common/src + AccCTR, 跑 gtest, 并用 lcov/genhtml 出覆盖率)
+#      三方依赖 (emock-0.9.0 / googletest-1.8.1 / huaweicloud-sdk-c-obs-3.23.9(截取 securec) / pybind11-2.10.3 /
+#      release-1.8.1) 由 workflow prepare_dependency 运行期下载到 ${ATOMGIT_WORKSPACE}/opensource(= <repo>/../opensource),
+#      故【镜像不预置 gtest/emock/easy_profiler/securec】。
+#
+#   2) 源码/脚本读出的真实依赖 (training/tf_rec_v1/src/{test_ut.sh,CMakeLists.txt,AccCTR/build/*}, training/common/src/{build.sh,CMakeLists.txt}):
+#      - 编译器: CMake find_package(OpenMP/MPI/PythonLibs 3.7 REQUIRED) + OpenMP; 工程 -D_GLIBCXX_USE_CXX11_ABI=0, 需
+#        支持 C++14 的编译器 => gcc 11.2.0(源码编译并软链 /usr/bin/gcc 等, 与原 addon 镜像一致)。
+#      - 构建工具: cmake(>=3.20) => 3.22.6。
+#      - 运行时: openmpi 4.1.5(mpirun/mpicc, 源码到 /usr/local/openmpi); test_ut.sh 做 mpirun→/usr/local/openmpi→/usr/lib64/openmpi 探测。
+#      - Python: 系统 python3.7(脚本以 `which python3.7` 定位, 且 tf_path=${python_path}/lib/python3.7/site-packages/tensorflow_core
+#        要求 TF1.15(tensorflow_core) 装在【系统】 python3.7 下, 不建/不激活 venv) => 源码编译 python3.7.5 到 /usr/local。
+#      - TF1.15 + npu_bridge: tf_rec_v1 CMake TF1 分支 link_directories 指向
+#        ${ASCEND_PATH}/../../tfplugin/latest/python/site-packages/npu_bridge/ 与 ${PYTHON_PATH}/lib/python3.7/site-packages/npu_bridge/,
+#        故系统 python3.7 装 tensorflow==1.15.0 与 npu_bridge-1.15.0(随构建上下文内置 wheel, 见第 8.1 步)。
+#      - 覆盖率: 脚本必须用 lcov+genhtml(README 亦约定)。CMake 以 -DCOVERAGE=on 注入 --coverage。
+#      - 其他: securec/libsecurec.so(opensource) 供 AccCTR ut; scp(build_test.sh 用) => openssh-clients;
+#        dos2unix; perl(及其 DateTime/TimeDate/Capture-Tiny 非核心模块, 供 lcov)。
+#
+#   3) 关键兼容性缺口 —— lcov 版本 (核对 1.13/1.16/2.1/2.3.2/2.4/2.5/2.6 源码后结论):
+#      门禁脚本使用仅 lcov>=2.0 才有的 `--filter branch` / `--rc geninfo_unexecuted_blocks=1`, 而原镜像经 yum(EPEL)装的
+#      lcov 1.x 无 --filter; 且脚本还用到两个【上游任何版本都不存在】的记号:
+#        - `--ignore-errors gcda`:  gcda 不是上游 error id(1.13~2.6 的 @lcovErrs 均无 gcda), 未知记号会致命报错;
+#        - `--rc geninfo_filter_threads=N`: 上游 1.x~2.6 的 rc 选项集均无 geninfo_filter_threads, 未知 rc 键在非 capture
+#          (geninfo 子进程)路径会以 ERROR_USAGE 致命。
+#      故本镜像源码安装 lcov 2.1(支持 --filter), 并对 lib/lcovutil.pm 打两处最小兼容垫片(与原镜像“能跑通门禁脚本”等价):
+#        (a) @lcovErrs 增加别名 ["gcda", $ERROR_GCOV], 使 `--ignore-errors gcda` 生效;
+#        (b) %geninfo_rc_opts 增加 "geninfo_filter_threads" => $lcovutil::maxParallelism, 令该 rc 键被接受(映射到并行度)而不致命。
+#
+#   4) 裁剪项(相对原镜像/基线):
+#        - 不装 devtoolset-7 / centos-release-scl(改用软链到 gcc11.2.0 的 /usr/bin/{gcc,g++,cc,c++})。
+#        - 不装 Ascend-cann-*-ops 算子包(约省 4~5G; UT 不跑 AscendC/aclnn 算子, 仅 toolkit)。
+#        - 不安装 Ascend-cann-tfplugin(CANN 9.2.1 已无该独立包; 改以 pip npu_bridge + 第 9.1 步 tfplugin 兼容垫片满足
+#          `source /usr/local/Ascend/tfplugin/set_env.sh` 与 CMake 的 tfplugin 链接路径)。
+#        - 不安装 HDF5(源码&CMake 实证 HDF5_PATH 仅为可选拼接到 CMAKE_PREFIX_PATH, 且无 find_package(HDF5)、无 #include<hdf5.h>,
+#          ${HDF5_INCLUDE_DIRS}/${HDF5_CXX_LIBRARIES} 恒为空; h5py 由 pip wheel 自带内置 HDF5)。
+#        - 不装 ucx(openmpi 不再 --with-ucx; UT 不跑多机 RDMA)。
+#        - 不建 tf1_env/tf2_env venv、不装 TF2.6/tf_slim/funcsigs/horovod、不装 tf_rec_v1 预编译包(门禁从源码构建)、
+#          不预置 emock/googletest/easy_profiler(运行期由 workflow 下载)。
+#        - 不装 scipy/scikit-learn/grpcio/lxml/bs4/vim/net-tools 等训练/推理期依赖(门禁未引用; lxml/bs4/urllib3 由 workflow 运行期 pip)。
+#        - 不向 /etc/profile 追加任何行(官方 centos:7.6.1810 的 /etc/profile 无需改动)。
+#
+#   5) 下载健壮性: gcc/lcov 用 dl() 多镜像回退; cmake/python/openmpi 用 `wget ... || wget ...` 双源; 均带 --tries/--timeout/--waitretry。
+#
+#   注: 仍内置 Ascend HDK 驱动用户态文件(--noexec 解包): training/common 依赖 <dsmi_common_interface.h> 与 lib64/driver 下的
+#       drvdsmi_host/error_manager 等; x86 CPU runner 不挂载宿主 NPU 驱动, 与原镜像结构保持一致。
+FROM centos:7.6.1810
+WORKDIR /tmp
+
+# 0. 替换 yum 源为华为云 centos-vault 7.6.1810（CentOS 7 已 EOL，官方源失效）
+RUN rm -f /etc/yum.repos.d/*.repo && \
+    printf '%s\n' \
+      '[base]' \
+      'name=CentOS-7.6.1810 - Base' \
+      'baseurl=https://mirrors.huaweicloud.com/centos-vault/7.6.1810/os/$basearch/' \
+      'gpgcheck=1' \
+      'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7' \
+      'enabled=1' \
+      '' \
+      '[updates]' \
+      'name=CentOS-7.6.1810 - Updates' \
+      'baseurl=https://mirrors.huaweicloud.com/centos-vault/7.6.1810/updates/$basearch/' \
+      'gpgcheck=1' \
+      'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7' \
+      'enabled=1' \
+      '' \
+      '[extras]' \
+      'name=CentOS-7.6.1810 - Extras' \
+      'baseurl=https://mirrors.huaweicloud.com/centos-vault/7.6.1810/extras/$basearch/' \
+      'gpgcheck=1' \
+      'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7' \
+      'enabled=1' \
+      '' \
+      '[centosplus]' \
+      'name=CentOS-7.6.1810 - Plus' \
+      'baseurl=https://mirrors.huaweicloud.com/centos-vault/7.6.1810/centosplus/$basearch/' \
+      'gpgcheck=1' \
+      'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7' \
+      'enabled=0' \
+      > /etc/yum.repos.d/CentOS-Base.repo && \
+    yum makecache
+
+# 1. 安装编译/构建环境
+# 说明: 去掉原镜像中门禁不需要的运行期包(devtoolset/scl、epel、openmpi-devel、hdf5-devel、openssh-server、
+#       vim、net-tools、db4-devel、libpcap-devel、tk-devel、pciutils、curl、tree、zip 等)。
+#   - gcc/gcc-c++(4.8.5) 作宿主编译器(m4/diffutils 供源码编译 gmp/mpfr/mpc/isl);
+#   - zlib-devel 供 gcc `--with-system-zlib`; xz/xz-devel 供 python _lzma; libffi-devel 供 ctypes;
+#   - perl + perl-DateTime/perl-TimeDate/perl-Capture-Tiny 供 lcov(非核心模块, 在 base 源即有);
+#   - git(unzip)供门禁 clone 仓库/解压 opensource; dos2unix; openssh-clients 供 build_test.sh 的 scp;
+#   - which/findutils/util-linux/gawk 供构建脚本(which/readlink/awk)。
+RUN yum -y install make wget unzip tar xz xz-devel zlib-devel bzip2 bzip2-devel openssl-devel ncurses-devel \
+    readline-devel sqlite-devel gdbm-devel libffi-devel patch m4 diffutils which findutils util-linux gawk \
+    gcc gcc-c++ git perl perl-DateTime perl-TimeDate perl-Capture-Tiny dos2unix openssh-clients && \
+    yum clean all && \
+    rm -rf /var/cache/yum
+
+# 2. 源码编译安装 gcc 11.2.0（宿主 gcc 4.8.5 全 bootstrap；下载→编译→安装→设为系统默认→裁剪，全部同一层）
+# 下载健壮性: dl() 对同一文件依次尝试多个镜像(每个镜像内 wget 自带 --tries/--timeout/--waitretry 重试)。
+RUN set -e; \
+    dl() { \
+      out="$1"; shift; \
+      for u in "$@"; do \
+        echo "=== download ${out} <- ${u}"; \
+        if wget -S --tries=3 --timeout=30 --waitretry=5 -O "${out}" "${u}"; then return 0; fi; \
+        rm -f "${out}"; echo "!!! mirror failed: ${u}"; \
+      done; \
+      echo "ERROR: all mirrors failed for ${out}" >&2; return 1; \
+    }; \
+    dl gcc-11.2.0.tar.gz \
+        https://mirrors.huaweicloud.com/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz \
+        https://mirrors.tuna.tsinghua.edu.cn/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz \
+        https://mirrors.nju.edu.cn/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz \
+        https://mirrors.ustc.edu.cn/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz; \
+    tar -zxf gcc-11.2.0.tar.gz; \
+    cd gcc-11.2.0; \
+    dl gmp-6.1.0.tar.bz2 \
+        https://mirrors.huaweicloud.com/gnu/gmp/gmp-6.1.0.tar.bz2 \
+        https://mirrors.tuna.tsinghua.edu.cn/gnu/gmp/gmp-6.1.0.tar.bz2 \
+        https://mirrors.nju.edu.cn/gnu/gmp/gmp-6.1.0.tar.bz2; \
+    dl mpfr-3.1.6.tar.bz2 \
+        https://mirrors.huaweicloud.com/gnu/mpfr/mpfr-3.1.6.tar.bz2 \
+        https://mirrors.tuna.tsinghua.edu.cn/gnu/mpfr/mpfr-3.1.6.tar.bz2; \
+    dl mpc-1.0.3.tar.gz \
+        https://mirrors.huaweicloud.com/gnu/mpc/mpc-1.0.3.tar.gz \
+        https://mirrors.tuna.tsinghua.edu.cn/gnu/mpc/mpc-1.0.3.tar.gz; \
+    dl isl-0.18.tar.bz2 \
+        https://gcc.gnu.org/pub/gcc/infrastructure/isl-0.18.tar.bz2 \
+        https://mirrors.ustc.edu.cn/gcc/infrastructure/isl-0.18.tar.bz2 \
+        https://mirrors.huaweicloud.com/gcc/infrastructure/isl-0.18.tar.bz2; \
+    # 修复 download_prerequisites 中 tar 解压 owner 问题（Docker 内 root 需 --no-same-owner）
+    sed -i "246s/tar -xf \"\${ar}\"/tar --no-same-owner -xf \"\${ar}\"/" contrib/download_prerequisites; \
+    ./contrib/download_prerequisites; \
+    ./configure --enable-languages=c,c++ --disable-multilib --with-system-zlib --prefix=/usr/local/gcc11.2.0 > /dev/null; \
+    make -j $(nproc); make -j install; cd ..; \
+    find gcc-11.2.0/ -name libstdc++.so.6.0.29 -exec cp {} /lib64/ \;; \
+    rm -rf gcc-11.2.0*; \
+    # 裁剪 gcc 安装目录内文档/插件(保留 bin/lib64/include/libexec 编译必需部分)
+    rm -rf /usr/local/gcc11.2.0/share/doc /usr/local/gcc11.2.0/share/man /usr/local/gcc11.2.0/share/info; \
+    rm -rf /usr/local/gcc11.2.0/libexec/gcc/*/*/install-tools /usr/local/gcc11.2.0/libexec/gcc/*/*/plugin
+
+ENV LD_LIBRARY_PATH=/usr/local/gcc11.2.0/lib64:$LD_LIBRARY_PATH \
+    PATH=/usr/local/gcc11.2.0/bin:$PATH
+
+# 将 gcc11 设为系统默认编译器；并软链 cc/c++（CentOS7 自带 /usr/bin/c++ 是 gcc 4.8.5 实体, 仅改 gcc/g++ 不够,
+# 否则 CXX 回落到 4.8.5, 不支持 C++14/__has_include）。
+RUN mv /usr/bin/gcc /usr/bin/gcc.bak && \
+    mv /usr/bin/g++ /usr/bin/g++.bak && \
+    rm -f /usr/bin/cc /usr/bin/c++ && \
+    ln -s /usr/local/gcc11.2.0/bin/gcc /usr/bin/gcc && \
+    ln -s /usr/local/gcc11.2.0/bin/g++ /usr/bin/g++ && \
+    ln -s /usr/local/gcc11.2.0/bin/gcc /usr/bin/cc && \
+    ln -s /usr/local/gcc11.2.0/bin/g++ /usr/bin/c++
+
+# 3. 源码编译安装 cmake 3.22.6（下载→编译→安装→裁剪同一层；CMakeLists 要求 >=3.20）
+RUN set -e; \
+    wget -S --tries=3 --timeout=30 --waitretry=5 -O cmake-3.22.6.tar.gz \
+        https://cmake.org/files/v3.22/cmake-3.22.6.tar.gz \
+      || wget -S --tries=3 --timeout=30 --waitretry=5 -O cmake-3.22.6.tar.gz \
+        https://mirrors.huaweicloud.com/cmake/cmake-3.22.6.tar.gz; \
+    gcc -v; \
+    tar -zxf cmake-3.22.6.tar.gz; \
+    cd cmake-3.22.6; \
+    ./bootstrap > /dev/null; make -j $(nproc); make install; cd ..; \
+    rm -rf cmake-3.22.6*; \
+    rm -rf /usr/local/share/doc /usr/local/share/man /usr/local/share/aclocal /usr/local/share/emacs
+
+# 4. 源码编译安装 python3.7.5（--enable-shared；脚本以 `which python3.7` 使用系统 python3.7）
+RUN set -e; \
+    wget -S --tries=3 --timeout=30 --waitretry=5 -O Python-3.7.5.tar.xz \
+        https://mirrors.huaweicloud.com/python/3.7.5/Python-3.7.5.tar.xz \
+      || wget -S --tries=3 --timeout=30 --waitretry=5 -O Python-3.7.5.tar.xz \
+        https://www.python.org/ftp/python/3.7.5/Python-3.7.5.tar.xz; \
+    gcc -v; \
+    tar -xf Python-3.7.5.tar.xz; \
+    cd Python-3.7.5; \
+    mkdir -p build; cd build; \
+    ../configure --enable-shared --prefix=/usr/local/python3.7.5 > /dev/null; \
+    make -j $(nproc); make install; \
+    cd ../../; rm -rf Python-3.7.5*; \
+    rm -rf /usr/local/python3.7.5/lib/python3.7/test /usr/local/python3.7.5/lib/python3.7/idlelib /usr/local/python3.7.5/lib/python3.7/turtledemo; \
+    find /usr/local/python3.7.5 -type d -name '__pycache__' -prune -exec rm -rf {} +; \
+    ldconfig
+
+ENV PATH=/usr/local/python3.7.5/bin:$PATH \
+    LD_LIBRARY_PATH=/usr/local/python3.7.5/lib:$LD_LIBRARY_PATH
+
+# 兜底：登录 shell 场景 PATH/LD_LIBRARY_PATH 不丢失（非登录进程走镜像 ENV）
+RUN echo 'export PATH=/usr/local/python3.7.5/bin:$PATH' > /etc/profile.d/python375.sh && \
+    echo 'export LD_LIBRARY_PATH=/usr/local/python3.7.5/lib:$LD_LIBRARY_PATH' >> /etc/profile.d/python375.sh && \
+    echo '/usr/local/python3.7.5/lib' > /etc/ld.so.conf.d/python375.conf && \
+    ldconfig
+
+# 不覆盖 /usr/bin/python（CentOS 的 python2，yum/系统工具依赖它）；仅补齐 python3/pip3 简写
+RUN ln -sf /usr/local/python3.7.5/bin/python3 /usr/bin/python3 && \
+    ln -sf /usr/local/python3.7.5/bin/pip3 /usr/bin/pip3
+
+# 配置 pip 源（华为云）
+RUN mkdir -p ~/.pip && \
+    printf '%s\n' \
+      '[global]' \
+      'index-url=https://repo.huaweicloud.com/repository/pypi/simple/' \
+      'trusted-host=repo.huaweicloud.com' \
+      'timeout=600' \
+      'retries=10' \
+      > ~/.pip/pip.conf
+
+# 5. 源码编译安装 openmpi 4.1.5（到固定前缀 /usr/local/openmpi；find_package(MPI REQUIRED) 与脚本的探测路径依赖它）
+# 已裁剪 ucx：UT 门禁不跑多机 RDMA。
+RUN set -e; \
+    wget -S --tries=3 --timeout=30 --waitretry=5 -O openmpi-4.1.5.tar.gz \
+        https://download.open-mpi.org/release/open-mpi/v4.1/openmpi-4.1.5.tar.gz \
+      || wget -S --tries=3 --timeout=30 --waitretry=5 -O openmpi-4.1.5.tar.gz \
+        https://mirrors.huaweicloud.com/openmpi/openmpi-4.1.5.tar.gz; \
+    gcc -v; \
+    tar -zxf openmpi-4.1.5.tar.gz; \
+    cd openmpi-4.1.5; \
+    ./configure --enable-orterun-prefix-by-default --prefix=/usr/local/openmpi CFLAGS="-fPIC" CXXFLAGS="-fPIC" > /dev/null; \
+    make -j $(nproc); make install; cd ..; \
+    rm -rf openmpi-4.1.5*; \
+    echo "/usr/local/openmpi/lib" > /etc/ld.so.conf.d/openmpi.conf; ldconfig
+
+ENV LD_LIBRARY_PATH=/usr/local/openmpi/lib:$LD_LIBRARY_PATH \
+    PATH=/usr/local/openmpi/bin:$PATH
+
+# 6. 设置驱动路径环境变量
+ARG ASCEND_BASE=/usr/local/Ascend
+ENV LD_LIBRARY_PATH=$ASCEND_BASE/driver/lib64:$ASCEND_BASE/driver/lib64/common:$ASCEND_BASE/driver/lib64/driver:$LD_LIBRARY_PATH
+
+# 6.1 内置 Ascend HDK 驱动用户态文件（头文件 + lib64，--noexec 解包）
+# 依据: training/common 依赖 <dsmi_common_interface.h> 并链接 lib64/driver 下 drvdsmi_host/error_manager 等;
+#       x86 CPU runner 不挂载宿主 NPU 驱动, 故镜像内解包。
+RUN wget -q --no-check-certificate -O /tmp/hdk.run \
+        "https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/Ascend%20HDK/Ascend%20HDK%2025.3.RC1/Ascend-hdk-310p-npu-driver_25.3.rc1_linux-x86-64.run" && \
+    mkdir -p /usr/local/Ascend && \
+    echo y | bash /tmp/hdk.run --noexec --extract=/usr/local/Ascend/ && \
+    rm -f /tmp/hdk.run && \
+    chmod -R 755 /usr/local/Ascend/driver/lib64 && \
+    ls -l /usr/local/Ascend/driver/include/dsmi_common_interface.h
+
+# 7. 下载并安装 CANN 9.2.1 toolkit（同一层下载→安装→清理）
+# 已裁剪: 不安装 Ascend-cann-*-ops / Ascend-cann-tfplugin（见文件头第 4 条）。
+# 门禁 source 的是 /usr/local/Ascend/ascend-toolkit/set_env.sh, toolkit 默认安装即提供该路径。
+RUN ARCH=$(uname -m) && \
+    TOOLKIT_URL="https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.2.1/Ascend-cann-toolkit_9.2.1_linux-${ARCH}.run" && \
+    wget -q "$TOOLKIT_URL" && \
+    chmod +x Ascend-cann-toolkit_*.run && \
+    bash Ascend-cann-toolkit_9.2.1*.run --quiet --install && \
+    rm -f Ascend-cann-*.run && \
+    ls -l /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
+
+# 8. 内置 gitcode 依赖 wheel（npu_bridge, x86_64）
+#   背景: gitcode.com/cann/tensorflow 的 release 下载在 GitHub runner 返回 HTTP 418(反爬/出口封锁), 故随构建上下文内置。
+#   来源: https://gitcode.com/cann/tensorflow/releases/download/tfa_v0.0.48_9.0.0/
+#   文件位于 image/RecSDK/wheels/（构建上下文 = image/RecSDK, 见 docker_build.sh）。
+COPY wheels/npu_bridge-1.15.0-py3-none-manylinux2014_x86_64.whl /tmp/wheels/
+
+# 9. 系统 python3.7 安装 TF1.15 + npu_bridge + 运行期依赖（全部同一层, 避免中间层占用）
+#   说明: 脚本以系统 python3.7(非 venv)运行/链接 TF1.15(tensorflow_core) 与 npu_bridge;
+#     protobuf 必须显式 pin(3.20.3), 否则 py3.7 下 TF1.15 会被装成 4.x 导致 import 失败;
+#     numpy 不显式安装——由 TF1.15(约束 numpy<1.19)与 h5py 解析出兼容版本;
+#     pybind11 预置(>=2.10.3): workflow prepare_dependency 只下载 pybind11-2.10.3.zip 而不解压, build.sh 会走 pip 分支,
+#     预置后可命中“已安装”分支, 避免运行期联网(pybind11_DIR 由 import 推导)。
+RUN set -e; \
+    DL() { out="$1"; shift; for u in "$@"; do \
+        echo "=== download ${out} <- ${u}"; \
+        if wget -S --tries=3 --timeout=30 --waitretry=5 -O "${out}" "${u}"; then return 0; fi; \
+        rm -f "${out}"; echo "!!! mirror failed: ${u}"; done; \
+      echo "ERROR: all mirrors failed for ${out}" >&2; return 1; }; \
+    DL tensorflow-1.15.0-cp37-cp37m-manylinux2010_x86_64.whl \
+        https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/MindX/OpenSource/python/packages/tensorflow-1.15.0-cp37-cp37m-manylinux2010_x86_64.whl; \
+    export CC=/usr/local/openmpi/bin/mpicc CXX=/usr/local/openmpi/bin/mpicxx MPICC=/usr/local/openmpi/bin/mpicc; \
+    pip3.7 install --quiet -U pip setuptools wheel; \
+    pip3.7 install --quiet tensorflow-1.15.0-cp37-cp37m-manylinux2010_x86_64.whl; \
+    pip3.7 install --quiet h5py==3.1.0; \
+    pip3.7 install --quiet /tmp/wheels/npu_bridge-1.15.0-py3-none-manylinux2014_x86_64.whl; \
+    pip3.7 install --quiet mpi4py "protobuf==3.20.3" "pybind11>=2.10.3"; \
+    rm -rf /root/.cache/pip /tmp/*; \
+    python3.7 -c "import numpy, h5py, tensorflow as tf, pybind11; print('tf', tf.__version__)"
+
+# 9.1 tfplugin 兼容垫片
+#   背景: CANN 9.2.1 不再提供 Ascend-cann-tfplugin, 但两 workflow 在 set -e 下仍 source
+#        /usr/local/Ascend/tfplugin/set_env.sh, 且 tf_rec_v1 CMake TF1 分支链接
+#        ${ASCEND_PATH}/../../tfplugin/latest/python/site-packages/npu_bridge/。
+#   方案: 令 tfplugin/latest/python/site-packages 指向系统 site-packages(内含 pip 安装的 npu_bridge),
+#        并写最小 set_env.sh(真实 npu 加载走已装 pip 包, 此处仅保证 source 成功且路径/变量合理)。
+RUN mkdir -p /usr/local/Ascend/tfplugin/latest/python && \
+    ln -sfn /usr/local/python3.7.5/lib/python3.7/site-packages /usr/local/Ascend/tfplugin/latest/python/site-packages && \
+    { echo '#!/bin/bash'; \
+      echo '# tfplugin 兼容垫片: 真实 npu_bridge 由系统 pip 包提供, 此处仅补齐路径与变量。'; \
+      echo 'TFPLUGIN_BASE=/usr/local/Ascend/tfplugin/latest'; \
+      echo 'export TFPLUGIN_PATH=$TFPLUGIN_BASE'; \
+      echo 'export PYTHONPATH=$TFPLUGIN_BASE/python/site-packages:$PYTHONPATH'; \
+      echo 'export LD_LIBRARY_PATH=$TFPLUGIN_BASE/lib:$LD_LIBRARY_PATH'; \
+    } > /usr/local/Ascend/tfplugin/set_env.sh && \
+    . /usr/local/Ascend/tfplugin/set_env.sh && \
+    ls -l /usr/local/Ascend/tfplugin/set_env.sh /usr/local/Ascend/tfplugin/latest/python/site-packages/npu_bridge
+
+# 9.2 覆盖率工具 lcov 2.1（源码安装到 /usr/local）+ 两处兼容垫片（理由见文件头第 3 条）
+#   垫片写入方式: printf('%s\n') 的参数不做反斜杠转义, 配合 sed 的 `r`(读文件插入) 命令, 保证 \$ 等字符原样写入。
+RUN set -e; \
+    dl() { \
+      out="$1"; shift; \
+      for u in "$@"; do \
+        echo "=== download ${out} <- ${u}"; \
+        if wget -S --tries=3 --timeout=30 --waitretry=5 -O "${out}" "${u}"; then return 0; fi; \
+        rm -f "${out}"; echo "!!! mirror failed: ${u}"; \
+      done; \
+      echo "ERROR: all mirrors failed for ${out}" >&2; return 1; \
+    }; \
+    dl lcov-2.1.tar.gz \
+        https://github.com/linux-test-project/lcov/releases/download/v2.1/lcov-2.1.tar.gz \
+        https://codeload.github.com/linux-test-project/lcov/tar.gz/refs/tags/v2.1; \
+    tar -zxf lcov-2.1.tar.gz; \
+    printf '%s\n' '                ["gcda", \$ERROR_GCOV],' > /tmp/patch_gcda.line; \
+    sed -i '/\["gcov",/r /tmp/patch_gcda.line' lcov-2.1/lib/lcovutil.pm; \
+    printf '%s\n' '          "geninfo_filter_threads"      => \$lcovutil::maxParallelism,' > /tmp/patch_threads.line; \
+    sed -i '/"geninfo_unexecuted_blocks"/r /tmp/patch_threads.line' lcov-2.1/lib/lcovutil.pm; \
+    grep -n 'gcda' lcov-2.1/lib/lcovutil.pm | grep ERROR_GCOV; \
+    grep -n 'geninfo_filter_threads' lcov-2.1/lib/lcovutil.pm; \
+    cd lcov-2.1; \
+    make install; \
+    cd ..; rm -rf lcov-2.1* /tmp/patch_gcda.line /tmp/patch_threads.line; \
+    rm -rf /usr/local/share/lcov/example /usr/local/share/lcov/tests; \
+    lcov --version; \
+    genhtml --version; \
+    grep -n 'gcda' /usr/local/lib/lcov/lcovutil.pm | grep ERROR_GCOV
+
+WORKDIR /home
+
+# 设置脚本所需变量值
+ENV ASCEND_SOFTWARE_NAME="RecSDK"
+ENV ASCEND_SOFTWARE_VERSION="26.2.0"
+
+COPY scripts/banner.sh /usr/local/bin/banner.sh
+RUN chmod +x /usr/local/bin/banner.sh
+
+ENTRYPOINT ["/usr/local/bin/banner.sh"]
+CMD ["/bin/bash"]
