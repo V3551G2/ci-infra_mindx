@@ -51,6 +51,8 @@
 #
 #   4) 下载健壮性: cmake/python 使用 dl() 多镜像回退; wget 自带 --tries/--timeout/--waitretry。
 FROM debian:12
+# 统一用 bash 执行 RUN（与门禁 .sh 脚本一致；CANN set_env.sh 亦按 bash 约定）
+SHELL ["/bin/bash", "-c"]
 WORKDIR /tmp
 
 # 0. 替换 apt 源为华为云 debian bookworm（Debian 12 默认 deb822 源改为经典 sources.list）
@@ -165,7 +167,11 @@ RUN ARCH=$(uname -m) && \
 #   说明: 以下依赖为 torchrec 构建/安装/测试所需(numpy / pyre-extensions / iopath / expecttest /
 #        gin-config / torchx / torchmetrics / hypothesis / usort / black 等)，以及 CIT/DT 运行器所需的
 #        pytest 系列，与原始镜像保持一致。
-RUN pip3 install -U pip && \
+#   注意: 必须先 source CANN set_env.sh —— torch>=2.6 在 import torch 时会自动加载 torch_npu 后端,
+#        而 torch_npu._C 依赖 libhccl.so(=工具链 lib64 提供, 门禁脚本运行期同样 source set_env.sh)。
+#        否则本节末尾 `import torch` 校验会因 "libhccl.so: cannot open shared object file" 而失败。
+RUN . /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    pip3 install -U pip && \
     pip3 install numpy==1.25.0 wheel decorator sympy==1.13.3 cffi==1.17.1 expecttest pybind11 \
         pyyaml psutil pathlib2 pandas==2.2.3 grpcio grpcio-tools==1.67.0 protobuf==5.28.2 \
         scipy==1.14.1 requests scikit-learn easydict attrs pytest pytest-cov pytest-html \

@@ -43,13 +43,14 @@ jobs:
           import sys
 
           # 子目录 -> 该仓可构建的 tag 全集（与各仓 image/<dir>/docker_build.sh 的 case 保持一致）
+          # "RecSDK": ["recsdk-rec-v1-aarch64", "recsdk-rec-v2-x86_64", "recsdk-tf-v1-aarch64", "recsdk-tf-v2-aarch64", "recsdk-add-on-x86_64", "recsdk-ops-a5-x86_64", "recsdk-ut_python-x86_64", "recsdk-ut_cpp-x86_64", "recsdk-ut_torchrec-x86_64"]
           DIR_TAGS = {
               "IndexSDK": ["indexsdk-x86_64", "indexsdk-aarch64", "indexsdk-ut_cpp-x86_64"],
               "RAGSDK": ["ragsdk-x86_64", "ragsdk-aarch64", "ragsdk-ut_python-x86_64", "ragsdk-presmoke-aarch64"],
               "MindCluster": ["mindcluster-ut-python-x86_64", "mindcluster-ut-cpp-x86_64"],
               "AgentSDK": ["agentsdk-aarch64", "agentsdk-ut-x86_64", "agentsdk-presmoke-aura-aarch64", "agentsdk-presmoke-claw-aarch64"],
               "MultimodalSDK": ["multimodalsdk-aarch64", "multimodalsdk-presmoke-aarch64"],
-              "RecSDK": ["recsdk-rec-v1-aarch64", "recsdk-rec-v2-x86_64", "recsdk-tf-v1-aarch64", "recsdk-tf-v2-aarch64", "recsdk-add-on-x86_64", "recsdk-ops-a5-x86_64", "recsdk-ut_python-x86_64", "recsdk-ut_cpp-x86_64", "recsdk-ut_torchrec-x86_64"],
+              "RecSDK": ["recsdk-ut_cpp-x86_64", "recsdk-ut_torchrec-x86_64"],
           }
 
           tag_input = os.environ.get("TAG_INPUT", "")
