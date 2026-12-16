@@ -96,16 +96,17 @@ RUN yum -y install make wget unzip tar xz zlib-devel bzip2 bzip2-devel openssl-d
     rm -rf /var/cache/yum
 
 # 2. 源码编译安装 gcc 11.2.0（宿主 gcc 4.8.5 全 bootstrap；下载→编译→安装→设为系统默认→裁剪，全部同一层）
-# 流程: 下载 gcc 源码与 gmp/mpfr/mpc/isl → configure → make → make install
-#       → 将新 libstdc++.so.6.0.29 拷入 /lib64 → 软链 /usr/bin/gcc(/g++) 指向 gcc11
+# 流程: 下载 gcc 源码 → ./contrib/download_prerequisites 自动拉取 gmp/mpfr/mpc/isl(gcc.gnu.org)
+#       → configure → make → make install → libstdc++.so.6.0.29 拷入 /lib64 → 软链 /usr/bin/gcc(/g++) 指向 gcc11
 # 说明: 原 CentOS 配方未用 --disable-bootstrap，此处保持一致(全 bootstrap 兼容性最好)。
-RUN wget -q https://mirrors.huaweicloud.com/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz && \
+# 说明: 源包与前置依赖统一走 ftp.gnu.org / gcc.gnu.org——对 GitHub runner 稳定可达。原先使用的
+#       mirrors.huaweicloud.com/gnu 前置华为云 WAF(响应头 Server: elb + Set-Cookie: HWWAFSESID)，
+#       会对 GitHub x86 runner(Azure eastus2 数据中心出口 IP)返回错误状态码(wget exit 8)，导致本层
+#       在首条 wget 即中断(与 recsdk-ut_python-x86_64 同一处失败)，故改用官方源。
+RUN wget -q --tries=5 --retry-connrefused --timeout=60 \
+        https://ftp.gnu.org/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz && \
     tar -zxf gcc-11.2.0.tar.gz && \
     cd gcc-11.2.0 && \
-    wget -q https://mirrors.huaweicloud.com/gnu/gmp/gmp-6.1.0.tar.bz2 && \
-    wget -q https://mirrors.huaweicloud.com/gnu/mpfr/mpfr-3.1.6.tar.bz2 && \
-    wget -q https://mirrors.huaweicloud.com/gnu/mpc/mpc-1.0.3.tar.gz && \
-    wget -q https://gcc.gnu.org/pub/gcc/infrastructure/isl-0.18.tar.bz2 && \
     # 修复 download_prerequisites 中 tar 解压 owner 问题（Docker 内 root 需 --no-same-owner）
     sed -i "246s/tar -xf \"\${ar}\"/tar --no-same-owner -xf \"\${ar}\"/" contrib/download_prerequisites && \
     ./contrib/download_prerequisites && \

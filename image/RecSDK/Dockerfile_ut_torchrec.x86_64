@@ -1,0 +1,191 @@
+# RecSDK UT_torchrec 门禁任务镜像 (UT_torch_rec, 见 .gitcode/workflows/.ut_torch_rec.yml)
+# 目标架构: x86_64
+# 基础 OS:  Debian 12 (bookworm)
+#
+# base 依据(严格沿用原始镜像):
+#   原始镜像 swr.cn-north-4.myhuaweicloud.com/ascend-mindx/mindx_x86:RecSDK_TorchRec_v1_20260818_02
+#   的 docker history 最底层为 debuerreotype 构建的 debian:bookworm(即 Debian 12) base
+#   (末层 CreatedBy: "# debian.sh --arch 'amd64' out/ 'bookworm'")。为"base 与原镜像一致",
+#   本镜像沿用 debian:12，不改 OS 家族。
+#
+# 来源与裁剪说明:
+#   基准文件: docker/Dockerfile.26.2.0-cann9.2.1-ubuntu22.04-py3.11-pt (26.2.0 软件栈基线:
+#             cmake 3.20.6 / python3.11 / CANN 9.2.1 toolkit / torch 2.6.0+cpu / torch-npu 2.6.0 /
+#             fbgemm_gpu 1.1.0+cpu)。该模板为 Ubuntu 写法，本镜像按 Debian 12 等价改写。
+#   软件栈: 与原镜像保持一致 —— 系统级(非 venv) python3.11.9 + 系统级 torch 2.6.0+cpu /
+#           torch-npu 2.6.0.rc1 / fbgemm_gpu 1.1.0+cpu，不引入 /opt/buildtools venv。
+#   原则: 先在 yml 找到任务入口(UT_torch_rec), 再读源码/构建脚本识别"真正的依赖", 然后裁剪。
+#
+#   1) 任务入口 (JOB_compile, container=本镜像, options=--user root, runs-on self-hosted x86 cpu=16):
+#        .ut_torch_rec.yml -> scripts/ut_torch_rec_execute.sh:
+#          source .../ascend-toolkit/set_env.sh
+#          cd training/torch_rec_v1/torchrec_npu && bash build_whl_torchrec1.1.0.sh   # torchrec 1.1.0 纯 python 打包
+#          export CC=/usr/bin/gcc CXX=/usr/bin/g++ && cmake --version
+#          cd training/torch_rec_v1/hybrid_torchrec && bash build_whl.sh               # cmake+make 编译
+#          cd .../hybrid_torchrec/test/dt && pip3 install pytest pytest-cov ... && bash test_all.sh  # pytest 跑 UT
+#      三方依赖 (torchrec-v1.1.0.zip / googletest / spdlog / json / emock / pybind11 / securec) 由 workflow
+#      prepare_dependency 与各 build.sh 运行期获取, 故镜像不预置这些源码/包。
+#
+#   2) 源码/构建脚本读出的真实依赖:
+#      - hybrid_torchrec/src/CMakeLists.txt: find_package(Torch/OpenMP REQUIRED) -> 仅需 torch + OpenMP(gcc 自带)；
+#        torchrec_embcache/src/**/CMakeLists.txt: find_package(Python3/Torch/pybind11/Threads/OpenMP REQUIRED) +
+#        securec(源码内置/运行期 git clone) -> 需 python3.x(含 Development 头) + pybind11 + torch。
+#        以上 CMake 均【不依赖 MPI / HDF5 / CANN ops】。
+#      - torchrec 1.1.0(cp311) 纯 python wheel(setup.py bdist_wheel), 不编译 C++/算子。
+#      - torchrec_npu/README 配套: torchrec 1.1.0 <-> torch 2.6.0+cpu + fbgemm_gpu 1.1.0+cpu。
+#      - python: 脚本以系统 python3.11 运行(python3 -m pip show torch / python3 setup.py), 且 CMake 的
+#        Torch 配置由 pip torch 提供 -> 系统级 python3.11.9 安装 torch 系列即可, 无需 venv。
+#      - 编译器: Debian 12 自带 gcc/g++ 12.2 (C++17/20), 无需源码编译 gcc。
+#      - 构建工具: cmake >= 3.20 -> 沿用基线 3.20.6 源码编译。
+#      - 覆盖率/测试: run_python_dt/test_all 使用 pytest + pytest-cov(--cov/--junitxml)。
+#
+#   3) 裁剪(相对原始镜像):
+#      - 【不安装 Ascend-cann-*-ops/kernels 算子包】: 门禁为 x86 CPU 门禁, 只编译并跑 CPU UT,
+#        构建模块(hybrid_torchrec/torchrec_embcache/torchrec)均不引用 aclnn/AscendC 算子, 仅需
+#        CANN toolkit 提供 set_env.sh 与运行期底层库(与同仓 Dockerfile_ut_cpp/ut_python/rec_v2 一致)。
+#      - 去掉原始镜像中门禁不需要的运行期包: openssh-server/client、vim、lcov、libpcap-dev、
+#        tk-dev、libdb-dev、pciutils、net-tools; 去掉未使用的 libhdf5-dev(pip 列表无 h5py)、
+#        libopenmpi-dev(构建模块无 find_package(MPI), UT 用 gloo 不用 MPI)。
+#      - 去掉 pip 列表里冗余的 cmake(已源码安装 3.20.6, 避免双 cmake 版本歧义)。
+#      - 清理 apt/pip 缓存、python 安装目录内 test/idlelib/turtledemo 与 __pycache__、下载临时文件。
+#
+#   4) 下载健壮性: cmake/python 使用 dl() 多镜像回退; wget 自带 --tries/--timeout/--waitretry。
+FROM debian:12
+WORKDIR /tmp
+
+# 0. 替换 apt 源为华为云 debian bookworm（Debian 12 默认 deb822 源改为经典 sources.list）
+RUN rm -f /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources && \
+    printf '%s\n' \
+      'deb http://repo.huaweicloud.com/debian/ bookworm main contrib non-free non-free-firmware' \
+      'deb http://repo.huaweicloud.com/debian/ bookworm-updates main contrib non-free non-free-firmware' \
+      'deb http://repo.huaweicloud.com/debian-security/ bookworm-security main contrib non-free non-free-firmware' \
+      > /etc/apt/sources.list && \
+    apt-get update
+
+# 1. 安装编译/构建环境（ca-certificates 供后续 https 下载）
+# 说明: g++ 拉入 gcc 12.2(系统编译器, 支持 C++17)；
+#       zlib/libbz2/libssl/libncurses/libsqlite/readline/libgdbm/liblzma/libffi 供 python3.11 源码编译；
+#       dos2unix 供 workflow 处理 *.sh；git 供 workflow https clone 与 securec 拉取；
+#       perl/automake/libtool/autoconf/m4 供 autotools 构建脚本。
+RUN apt-get update && \
+    apt-get -y install ca-certificates make wget unzip zlib1g-dev bzip2 libbz2-dev libssl-dev \
+    libncurses5-dev libncursesw5-dev libsqlite3-dev libreadline-dev libgdbm-dev liblzma-dev \
+    libexpat1-dev libffi-dev patch dos2unix g++ automake libtool autoconf m4 perl git e2fsprogs && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+# 2. 源码编译安装 cmake 3.20.6（下载→编译→安装→裁剪同一层；CMakeLists 要求 cmake>=3.20）
+RUN set -e; \
+    dl() { \
+      out="$1"; shift; \
+      for u in "$@"; do \
+        echo "=== download ${out} <- ${u}"; \
+        if wget -q --tries=3 --timeout=30 --waitretry=5 -O "${out}" "${u}"; then return 0; fi; \
+        rm -f "${out}"; echo "!!! mirror failed: ${u}"; \
+      done; \
+      echo "ERROR: all mirrors failed for ${out}" >&2; return 1; \
+    }; \
+    dl cmake-3.20.6.tar.gz \
+        https://cmake.org/files/v3.20/cmake-3.20.6.tar.gz \
+        https://mirrors.huaweicloud.com/cmake/cmake-3.20.6.tar.gz; \
+    gcc -v; \
+    tar -zxf cmake-3.20.6.tar.gz; \
+    cd cmake-3.20.6; \
+    ./bootstrap > /dev/null; make -j $(nproc); make install; cd ..; \
+    rm -rf cmake-3.20.6*; \
+    # 裁剪 cmake 文档/man/aclocal/emacs（安装于 /usr/local/share 下，仅 cmake 使用）
+    rm -rf /usr/local/share/doc /usr/local/share/man /usr/local/share/aclocal /usr/local/share/emacs
+
+# 3. 源码编译安装 python3.11.9（--enable-shared；下载→编译→安装→裁剪同一层）
+# 说明: 沿用原镜像的 python 版本与安装前缀 /usr/local/python3.11.9（系统级安装 torch 系列）。
+RUN set -e; \
+    dl() { \
+      out="$1"; shift; \
+      for u in "$@"; do \
+        echo "=== download ${out} <- ${u}"; \
+        if wget -q --tries=3 --timeout=30 --waitretry=5 -O "${out}" "${u}"; then return 0; fi; \
+        rm -f "${out}"; echo "!!! mirror failed: ${u}"; \
+      done; \
+      echo "ERROR: all mirrors failed for ${out}" >&2; return 1; \
+    }; \
+    dl Python-3.11.9.tgz \
+        https://mirrors.huaweicloud.com/python/3.11.9/Python-3.11.9.tgz \
+        https://www.python.org/ftp/python/3.11.9/Python-3.11.9.tgz; \
+    gcc -v; \
+    tar -xzf Python-3.11.9.tgz; \
+    cd Python-3.11.9; \
+    mkdir -p build; cd build; \
+    ../configure --enable-shared --prefix=/usr/local/python3.11.9 > /dev/null; \
+    make -j $(nproc); make install; \
+    cd ../../; rm -rf Python-3.11.9*; \
+    # 裁剪 python 标准库测试套件/IDLE/演示（保留 ensurepip，venv 创建依赖它）
+    rm -rf /usr/local/python3.11.9/lib/python3.11/test /usr/local/python3.11.9/lib/python3.11/idlelib /usr/local/python3.11.9/lib/python3.11/turtledemo; \
+    find /usr/local/python3.11.9 -type d -name '__pycache__' -prune -exec rm -rf {} +; \
+    ldconfig
+
+ENV PATH=/usr/local/python3.11.9/bin:$PATH \
+    LD_LIBRARY_PATH=/usr/local/python3.11.9/lib:$LD_LIBRARY_PATH
+
+# 兜底：写入 /etc/profile.d，确保登录 shell 场景 PATH/LD_LIBRARY_PATH 不丢失（非登录进程走镜像 ENV）
+RUN echo 'export PATH=/usr/local/python3.11.9/bin:$PATH' > /etc/profile.d/python3119.sh && \
+    echo 'export LD_LIBRARY_PATH=/usr/local/python3.11.9/lib:$LD_LIBRARY_PATH' >> /etc/profile.d/python3119.sh && \
+    echo '/usr/local/python3.11.9/lib' > /etc/ld.so.conf.d/python3119.conf && \
+    ldconfig
+
+# 沿用原镜像：把 python3/pip3 软链到系统简写命令（Debian 12 无 /usr/bin/python，避免影响系统工具）
+RUN ln -sf /usr/local/python3.11.9/bin/python3 /usr/bin/python && \
+    ln -sf /usr/local/python3.11.9/bin/pip3 /usr/bin/pip
+
+# 配置 pip 源（华为云 + PyTorch CPU 源）
+RUN mkdir -p ~/.pip && touch ~/.pip/pip.conf && \
+    echo "[global]" > ~/.pip/pip.conf && \
+    echo "trusted-host=repo.huaweicloud.com download.pytorch.org download-r2.pytorch.org" >> ~/.pip/pip.conf && \
+    echo "index-url=https://repo.huaweicloud.com/repository/pypi/simple/" >> ~/.pip/pip.conf && \
+    echo "extra-index-url=https://download.pytorch.org/whl/cpu" >> ~/.pip/pip.conf && \
+    echo "timeout=600" >> ~/.pip/pip.conf && \
+    echo "retries=10" >> ~/.pip/pip.conf
+
+# 4. 设置驱动路径环境变量（x86 CPU runner 运行期由宿主挂载 /usr/local/Ascend/driver）
+ARG ASCEND_BASE=/usr/local/Ascend
+ENV LD_LIBRARY_PATH=$ASCEND_BASE/driver/lib64:$ASCEND_BASE/driver/lib64/common:$ASCEND_BASE/driver/lib64/driver:$LD_LIBRARY_PATH
+
+# 5. 下载并安装 CANN 9.2.1 toolkit（同一层下载→安装→清理）
+# 已裁剪: 不安装 Ascend-cann-*-ops/kernels 算子包（依据见文件头第 3 条）。门禁 source 的
+# /usr/local/Ascend/ascend-toolkit/set_env.sh 由 toolkit 默认安装路径提供。
+RUN ARCH=$(uname -m) && \
+    TOOLKIT_URL="https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.2.1/Ascend-cann-toolkit_9.2.1_linux-${ARCH}.run" && \
+    wget -q "$TOOLKIT_URL" && \
+    chmod +x Ascend-cann-toolkit_*.run && \
+    bash Ascend-cann-toolkit_9.2.1*.run --quiet --install && \
+    rm -f Ascend-cann-*.run && \
+    ls -l /usr/local/Ascend/ascend-toolkit/set_env.sh
+
+# 6. 系统级安装 torch 门禁依赖（同一层，避免中间层占用空间）
+#   配套: torchrec 1.1.0 <-> torch 2.6.0+cpu + fbgemm_gpu 1.1.0+cpu + torch-npu 2.6.0.rc1（见 torchrec_npu/README）。
+#   说明: 以下依赖为 torchrec 构建/安装/测试所需(numpy / pyre-extensions / iopath / expecttest /
+#        gin-config / torchx / torchmetrics / hypothesis / usort / black 等)，以及 CIT/DT 运行器所需的
+#        pytest 系列，与原始镜像保持一致。
+RUN pip3 install -U pip && \
+    pip3 install numpy==1.25.0 wheel decorator sympy==1.13.3 cffi==1.17.1 expecttest pybind11 \
+        pyyaml psutil pathlib2 pandas==2.2.3 grpcio grpcio-tools==1.67.0 protobuf==5.28.2 \
+        scipy==1.14.1 requests scikit-learn easydict attrs pytest pytest-cov pytest-html \
+        Cython absl-py gin-config && \
+    pip3 install torch==2.6.0+cpu fbgemm_gpu==1.1.0+cpu --index-url https://download.pytorch.org/whl/cpu && \
+    pip3 install torch-npu==2.6.0.rc1 tensorboard==2.18.0 black hypothesis==6.70.1 iopath \
+        pyre-extensions scikit-build torchmetrics==1.0.3 torchx tqdm usort && \
+    rm -rf /root/.cache/pip && \
+    # 清理各包 __pycache__（构建/运行不需要）
+    find /usr/local/python3.11.9 -type d -name '__pycache__' -prune -exec rm -rf {} + ; \
+    python3 -c "import torch, fbgemm_gpu; print('torch', torch.__version__)"
+
+WORKDIR /home
+
+# 设置脚本所需变量值
+ENV ASCEND_SOFTWARE_NAME="RecSDK"
+ENV ASCEND_SOFTWARE_VERSION="26.2.0"
+
+COPY scripts/banner.sh /usr/local/bin/banner.sh
+RUN chmod +x /usr/local/bin/banner.sh
+
+ENTRYPOINT ["/usr/local/bin/banner.sh"]
+CMD ["/bin/bash"]
