@@ -122,38 +122,20 @@ RUN yum -y install make wget unzip tar xz xz-devel zlib-devel bzip2 bzip2-devel 
     rm -rf /var/cache/yum
 
 # 2. 源码编译安装 gcc 11.2.0（宿主 gcc 4.8.5 全 bootstrap；下载→编译→安装→设为系统默认→裁剪，全部同一层）
-# 下载健壮性: dl() 对同一文件依次尝试多个镜像(每个镜像内 wget 自带 --tries/--timeout/--waitretry 重试)。
+# 源选择(规避华为云 WAF): gcc 源包与前置依赖统一走 gnu 官方源(ftp.gnu.org / gcc.gnu.org)。
+#   mirrors.huaweicloud.com/gnu 前置华为云 WAF, 对 GitHub x86 runner 出口 IP 返回 429 Too Many Requests;
+#   mirrors.tuna.tsinghua.edu.cn 返回 403 Forbidden。故不再手动 dl() 前置依赖, 改由
+#   ./contrib/download_prerequisites 从 http://gcc.gnu.org/pub/gcc/infrastructure/ 自动拉取 gmp/mpfr/mpc/isl
+#   (GCC 11.2.0 该脚本经 http(非 ftp)下载, 无 FTP 端口被墙风险)。
 RUN set -e; \
-    dl() { \
-      out="$1"; shift; \
-      for u in "$@"; do \
-        echo "=== download ${out} <- ${u}"; \
-        if wget -S --tries=3 --timeout=30 --waitretry=5 -O "${out}" "${u}"; then return 0; fi; \
-        rm -f "${out}"; echo "!!! mirror failed: ${u}"; \
-      done; \
-      echo "ERROR: all mirrors failed for ${out}" >&2; return 1; \
-    }; \
-    dl gcc-11.2.0.tar.gz \
-        https://mirrors.huaweicloud.com/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz \
-        https://mirrors.tuna.tsinghua.edu.cn/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz \
-        https://mirrors.nju.edu.cn/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz \
-        https://mirrors.ustc.edu.cn/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz; \
+    wget -S --tries=5 --retry-connrefused --timeout=60 -O gcc-11.2.0.tar.gz \
+        https://ftp.gnu.org/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz \
+      || wget -S --tries=5 --retry-connrefused --timeout=60 -O gcc-11.2.0.tar.gz \
+        https://mirrors.ustc.edu.cn/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz \
+      || wget -S --tries=5 --retry-connrefused --timeout=60 -O gcc-11.2.0.tar.gz \
+        https://mirrors.nju.edu.cn/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz; \
     tar -zxf gcc-11.2.0.tar.gz; \
     cd gcc-11.2.0; \
-    dl gmp-6.1.0.tar.bz2 \
-        https://mirrors.huaweicloud.com/gnu/gmp/gmp-6.1.0.tar.bz2 \
-        https://mirrors.tuna.tsinghua.edu.cn/gnu/gmp/gmp-6.1.0.tar.bz2 \
-        https://mirrors.nju.edu.cn/gnu/gmp/gmp-6.1.0.tar.bz2; \
-    dl mpfr-3.1.6.tar.bz2 \
-        https://mirrors.huaweicloud.com/gnu/mpfr/mpfr-3.1.6.tar.bz2 \
-        https://mirrors.tuna.tsinghua.edu.cn/gnu/mpfr/mpfr-3.1.6.tar.bz2; \
-    dl mpc-1.0.3.tar.gz \
-        https://mirrors.huaweicloud.com/gnu/mpc/mpc-1.0.3.tar.gz \
-        https://mirrors.tuna.tsinghua.edu.cn/gnu/mpc/mpc-1.0.3.tar.gz; \
-    dl isl-0.18.tar.bz2 \
-        https://gcc.gnu.org/pub/gcc/infrastructure/isl-0.18.tar.bz2 \
-        https://mirrors.ustc.edu.cn/gcc/infrastructure/isl-0.18.tar.bz2 \
-        https://mirrors.huaweicloud.com/gcc/infrastructure/isl-0.18.tar.bz2; \
     # 修复 download_prerequisites 中 tar 解压 owner 问题（Docker 内 root 需 --no-same-owner）
     sed -i "246s/tar -xf \"\${ar}\"/tar --no-same-owner -xf \"\${ar}\"/" contrib/download_prerequisites; \
     ./contrib/download_prerequisites; \
