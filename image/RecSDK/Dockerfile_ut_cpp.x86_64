@@ -50,6 +50,11 @@
 #      故本镜像源码安装 lcov 2.1(支持 --filter), 并对 lib/lcovutil.pm 打两处最小兼容垫片(与原镜像“能跑通门禁脚本”等价):
 #        (a) @lcovErrs 增加别名 ["gcda", $ERROR_GCOV], 使 `--ignore-errors gcda` 生效;
 #        (b) %geninfo_rc_opts 增加 "geninfo_filter_threads" => $lcovutil::maxParallelism, 令该 rc 键被接受(映射到并行度)而不致命。
+#      另: gcc11 引发两处相对原镜像(gcc7.3.0)的回归, 镜像内做最小化规避(不改 RecSDK 源码):
+#        (c) UT_AccCTR: gcc11 异常覆盖数据使 geninfo 报致命 (mismatch); 而 build_test.sh 的 `lcov ... --filter branch`
+#            未带 --ignore-errors => 追加 lcovrc `ignore_errors = mismatch`(并设 LCOV_HOME 使其生效);
+#        (d) UT_Cpp_tf1: googletest-1.8.1 的 CMake 硬编码 "-Werror", 把 gtest-death-test.cc 的 maybe-uninitialized
+#            误报升级为 error => 设 ENV CXXFLAGS="-Wno-error=maybe-uninitialized"(具体警告优先于 -Werror)。
 #
 #   4) 裁剪项(相对原镜像/基线):
 #        - 不装 devtoolset-7 / centos-release-scl(改用软链到 gcc11.2.0 的 /usr/bin/{gcc,g++,cc,c++})。
@@ -309,6 +314,8 @@ RUN mkdir -p /usr/local/Ascend/tfplugin/latest/python && \
 
 # 9.2 覆盖率工具 lcov 2.1（源码安装到 /usr/local）+ 两处兼容垫片（理由见文件头第 3 条）
 #   垫片写入方式: printf('%s\n') 的参数不做反斜杠转义, 配合 sed 的 `r`(读文件插入) 命令, 保证 \$ 等字符原样写入。
+#   另追加 lcovrc 默认忽略 mismatch：gcc11 的异常覆盖数据会使 geninfo 报致命 (mismatch)（AccCTR/build_test.sh 第49行
+#   的 `lcov ... --filter branch` 未带 --ignore-errors，历史报错即此）；lcov 2.1 仅从 $HOME/.lcovrc 或 $LCOV_HOME/etc/lcovrc 读配置。
 RUN set -e; \
     dl() { \
       out="$1"; shift; \
@@ -333,9 +340,19 @@ RUN set -e; \
     make install; \
     cd ..; rm -rf lcov-2.1* /tmp/patch_gcda.line /tmp/patch_threads.line; \
     rm -rf /usr/local/share/lcov/example /usr/local/share/lcov/tests; \
+    printf '%s\n' 'ignore_errors = mismatch' >> /usr/local/etc/lcovrc; \
+    grep -n 'ignore_errors' /usr/local/etc/lcovrc; \
     lcov --version; \
     genhtml --version; \
     grep -n 'gcda' /usr/local/lib/lcov/lcovutil.pm | grep ERROR_GCOV
+
+# LCOV_HOME 使 lcov 2.1 读取 /usr/local/etc/lcovrc（其默认仅查 $HOME/.lcovrc 与 $LCOV_HOME/etc/lcovrc）。
+ENV LCOV_HOME=/usr/local
+
+# gcc11 下 googletest-1.8.1 的 CMake 内置 "-Wall -Wshadow -Werror"（internal_utils.cmake:102），会把
+# gtest-death-test.cc:1224 的 maybe-uninitialized 误报升级为 error，导致 UT_Cpp_tf1 编译 googletest 失败；
+# 用 CXXFLAGS 注入最小粒度抑制（-Wno-error=<foo> 优先级高于 -Werror，与命令行先后顺序无关）。
+ENV CXXFLAGS="-Wno-error=maybe-uninitialized"
 
 WORKDIR /home
 
