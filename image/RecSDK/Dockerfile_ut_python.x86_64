@@ -316,10 +316,11 @@ RUN wget -q https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/MindX/OpenSource
     pip3.7 install --quiet tensorflow-1.15.0-cp37-cp37m-manylinux2010_x86_64.whl && \
     pip3.7 install --quiet /tmp/wheels/npu_bridge-1.15.0-py3-none-manylinux2014_x86_64.whl && \
     pip3.7 install --quiet /tmp/wheels/npu_device-2.6.5-py3-none-manylinux2014_x86_64.whl && \
-    # python3.7 setup.py 需要 packaging；测试经 mx_rec/rec_sdk_common 需要 pandas/six/mpi4py
+    # python3.7 setup.py 需要 packaging；测试经 mx_rec/rec_sdk_common 需要 pandas/six/mpi4py；
+    # rec_sdk_common/perf_factory/bind_cpu.py 导入 psutil(UT_Python_common/tf1 收集期即需要)
     # 注: numpy 不在此显式安装——TF1.15 约束 numpy<1.19，由 TF 包与 h5py/pandas 的依赖解析出兼容版本；
     #     若此处再裸装 numpy 会升到 1.21 触发 TF1.15 import 失败(由本层末尾的 import 断言兜底)。
-    pip3.7 install --quiet pandas six mpi4py && \
+    pip3.7 install --quiet pandas six mpi4py psutil && \
     pip3.7 install --quiet "protobuf==3.20.3" && \
     # UT 运行器 run_python_dt.sh 依赖 pytest(--cov/--html/--junit-xml) 与 coverage
     pip3.7 install --quiet "pytest==7.1.1" "pytest-cov==4.1.0" pytest-html coverage && \
