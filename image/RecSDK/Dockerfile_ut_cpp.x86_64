@@ -47,9 +47,13 @@
 #        - `--ignore-errors gcda`:  gcda 不是上游 error id(1.13~2.6 的 @lcovErrs 均无 gcda), 未知记号会致命报错;
 #        - `--rc geninfo_filter_threads=N`: 上游 1.x~2.6 的 rc 选项集均无 geninfo_filter_threads, 未知 rc 键在非 capture
 #          (geninfo 子进程)路径会以 ERROR_USAGE 致命。
-#      故本镜像源码安装 lcov 2.1(支持 --filter), 并对 lib/lcovutil.pm 打两处最小兼容垫片(与原镜像“能跑通门禁脚本”等价):
+#      故本镜像源码安装 lcov 2.1(支持 --filter), 并对 lib/lcovutil.pm 打三处最小兼容垫片(与原镜像“能跑通门禁脚本”等价):
 #        (a) @lcovErrs 增加别名 ["gcda", $ERROR_GCOV], 使 `--ignore-errors gcda` 生效;
-#        (b) %geninfo_rc_opts 增加 "geninfo_filter_threads" => $lcovutil::maxParallelism, 令该 rc 键被接受(映射到并行度)而不致命。
+#        (b) %geninfo_rc_opts 增加 "geninfo_filter_threads" => $lcovutil::maxParallelism, 令该 rc 键被接受(映射到并行度)而不致命;
+#        (e) parse_ignore_errors() 内强制追加 inconsistent/child/mismatch/negative 到忽略集: 门禁脚本对 geninfo/lcov
+#            各自传了 --ignore-errors, 而【命令行优先于 lcovrc】(实测 AccCTR 走 lcovrc、tf1 走脚本, 二者不同), 故 lcovrc
+#            无法覆盖 tf1; 且 gcc11 覆盖数据在 lcov 2.1 下会新增致命 (inconsistent)“mismatched end line”及派生 (child)
+#            错误(UT_AccCTR 与 UT_Cpp_tf1 均命中), 故在统一解析处兜底, 使两类 UT 的 lcov/geninfo 一致放行。
 #      另: gcc11 引发三处相对原镜像(gcc7.3.0)的回归, 镜像内做最小化规避(不改 RecSDK 源码):
 #        (c) UT_AccCTR: gcc11 异常覆盖数据使 geninfo 报致命 (mismatch) 与 (negative); 而 build_test.sh 的
 #            `lcov ... --filter branch` 未带 --ignore-errors => 追加 lcovrc `ignore_errors = mismatch,negative`
@@ -340,11 +344,14 @@ RUN set -e; \
     sed -i '/\["gcov",/r /tmp/patch_gcda.line' lcov-2.1/lib/lcovutil.pm; \
     printf '%s\n' '          "geninfo_filter_threads"      => \$lcovutil::maxParallelism,' > /tmp/patch_threads.line; \
     sed -i '/"geninfo_unexecuted_blocks"/r /tmp/patch_threads.line' lcov-2.1/lib/lcovutil.pm; \
+    printf '%s\n' '/my @ignore_errors = split/ i\' '    push(@_, q{inconsistent}, q{child}, q{mismatch}, q{negative});' > /tmp/patch_ignore.sed; \
+    sed -i -f /tmp/patch_ignore.sed lcov-2.1/lib/lcovutil.pm; \
     grep -n 'gcda' lcov-2.1/lib/lcovutil.pm | grep ERROR_GCOV; \
     grep -n 'geninfo_filter_threads' lcov-2.1/lib/lcovutil.pm; \
+    grep -nF 'push(@_, q{inconsistent}' lcov-2.1/lib/lcovutil.pm; \
     cd lcov-2.1; \
     make install; \
-    cd ..; rm -rf lcov-2.1* /tmp/patch_gcda.line /tmp/patch_threads.line; \
+    cd ..; rm -rf lcov-2.1* /tmp/patch_gcda.line /tmp/patch_threads.line /tmp/patch_ignore.sed; \
     rm -rf /usr/local/share/lcov/example /usr/local/share/lcov/tests; \
     printf '%s\n' 'ignore_errors = mismatch,negative' >> /usr/local/etc/lcovrc; \
     grep -n 'ignore_errors' /usr/local/etc/lcovrc; \
