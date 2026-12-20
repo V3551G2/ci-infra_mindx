@@ -61,11 +61,12 @@ jobs:
           tag_to_dir = {t: d for d, tags in DIR_TAGS.items() for t in tags}
 
           if tag_input:
-              # workflow_dispatch 指定单个 tag
+              # workflow_dispatch 指定单个 tag：只构建这一个 tag
+              # （修复：原先仅反查到目录再按目录展开，会把该目录下所有 tag 全部触发）
               if tag_input not in tag_to_dir:
                   print(f"::error::Unknown tag: {tag_input}")
                   sys.exit(1)
-              target_dirs = [tag_to_dir[tag_input]]
+              matrix = [{"tag": tag_input, "dir": tag_to_dir[tag_input]}]
           elif before and after and before != "0" * 40:
               # push：根据本次 push 改动的 image/<dir> 子目录自动确定
               try:
@@ -82,11 +83,11 @@ jobs:
                   target_dirs = []
               # 未命中任何 image 子目录（例如只改了 workflow 等非 image 文件）时构建 0 个镜像，
               # 不再回退全量（否则任何 workflow 改动都会触发所有 SDK 的全量重建）。
+              matrix = [{"tag": t, "dir": d} for d in target_dirs for t in DIR_TAGS[d]]
           else:
               # workflow_dispatch 未指定 tag：全量
               target_dirs = list(DIR_TAGS.keys())
-
-          matrix = [{"tag": t, "dir": d} for d in target_dirs for t in DIR_TAGS[d]]
+              matrix = [{"tag": t, "dir": d} for d in target_dirs for t in DIR_TAGS[d]]
           # 空矩阵会使 build job 因 "Matrix vector ... does not contain any values" 报错，
           # 故用哨兵条目占位，再由 build job 的 if(has_targets) 跳过该 job。
           data = json.dumps(matrix) if matrix else json.dumps([{"tag": "_noop", "dir": "_none"}])
