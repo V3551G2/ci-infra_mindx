@@ -32,10 +32,9 @@
 #     6) 裁剪: tf2_env(TF2.6.5/npu_device venv，门禁不构建 TF2)、ucx(openmpi 编译不再 --with-ucx)、
 #        tf_rec_v1 预装包(门禁自身从源码编译)、vim/openssh-client/lcov/libpcap-dev/libhdf5-dev 等
 #        非编译必需 apt 包，以及 gcc/cmake/python 安装目录内的文档/测试/缓存。
-#     7) clang-tidy 不预置: Clangtidy_TF 运行期自行 `pip install clang-tidy`；且 Clangtidy_TF/TF_v2 的
-#        execute 脚本都按 `training/torch_rec_v2` 过滤变更文件，对 TF 变更会提前 exit 0，实际不会调用
-#        clang-tidy。故镜像内预置 clang-tidy 对当前门禁无收益。(若后续修正过滤脚本真正检查 tf_rec_v2，
-#        可在本镜像追加 clang-tidy 二进制，参考 image/IndexSDK/script/llvm_22.1.8.sh。)
+#     7) clang-tidy 已预置 (pip3.7 install clang-tidy)：Clangtidy_TF / Clangtidy_TF_v2 的 compile
+#        步骤需要 clang-tidy 可执行文件；预置后 `command -v clang-tidy || pip install clang-tidy`
+#        会跳过运行期约 5 分钟的下载安装。
 FROM ubuntu:20.04
 WORKDIR /tmp
 
@@ -251,6 +250,10 @@ RUN ARCH=$(uname -m) && \
     pip3.7 install --quiet /tmp/wheels/npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl --force-reinstall && \
     pip3.7 install --quiet /tmp/wheels/npu_device-2.6.5-py3-none-manylinux2014_aarch64.whl --force-reinstall && \
     pip3.7 install --quiet packaging numpy && \
+    # clang-tidy 预装: Clangtidy_TF / Clangtidy_TF_v2 门禁运行期需要 clang-tidy 可执行文件；
+    #   预置后工作流 compile 步骤 `command -v clang-tidy || pip install clang-tidy` 将跳过
+    #   运行期约 5 分钟的下载安装（wheel 约 43MB，含 LLVM clang-tidy 可执行文件）。
+    pip3.7 install --quiet clang-tidy && \
     # === 4. 清理pip缓存、venv内__pycache__与所有下载的临时文件（保留 TF 完整包，切勿裁剪 keras 等运行必需模块）===
     rm -rf /root/.cache/pip && \
     find /opt/buildtools -type d -name '__pycache__' -prune -exec rm -rf {} + && \

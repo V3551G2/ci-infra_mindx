@@ -25,10 +25,10 @@
 #       而 26.2.0 的 TF 模板仅有 openEuler22.03 与 ubuntu20.04 两版 (aarch64 门禁对应 openEuler)，
 #       故新镜像 base 取 openeuler/openeuler:22.03-lts-sp4，与同仓 Build_torchrec 镜像保持一致。
 #
-#   遗留 (待镜像正式上库时再最终决策):
-#     - 本镜像用 pip 包 npu_bridge 取代 Ascend-cann-tfplugin，不再自带 /usr/local/Ascend/tfplugin/set_env.sh。
-#       旧 .build_TF.yml 在 `set -e` 下仍会 source 该文件，故下方(第10步)加了防御式兼容垫片，令旧门禁零改动可用。
-#       若最终决定同步更新 .build_TF.yml (去掉/替换该 source，与 .build_TF_v2.yml 对齐)，则该垫片可一并删除。
+#   说明:
+#     - 本镜像用 pip 包 npu_bridge 取代 Ascend-cann-tfplugin，不自带 /usr/local/Ascend/tfplugin/set_env.sh。
+#       .build_TF.yml 中原有的 `source /usr/local/Ascend/tfplugin/set_env.sh` 已移除
+#       (门禁仓 develop, commit 5ef5e352；并已验证 Build_TF 全量编译通过)，故原防御式兼容垫片已一并删除。
 FROM openeuler/openeuler:22.03-lts-sp4
 WORKDIR /tmp
 
@@ -297,21 +297,6 @@ RUN ARCH=$(uname -m) && \
     rm -rf /root/.cache/pip && \
     find /opt/buildtools -type d -name '__pycache__' -prune -exec rm -rf {} + && \
     rm -rf /tmp/*
-
-# 10.兼容垫片：26.2.0 起 Ascend-cann-tfplugin 已由 pip 包 npu_bridge 取代，本镜像不再自带
-#    /usr/local/Ascend/tfplugin/set_env.sh；而旧门禁 .build_TF.yml 在 `set -e` 下仍会 `source` 该文件，
-#    文件缺失会使编译步骤直接失败。此处仅在文件不存在时创建占位版（若 npu_bridge 已自带则不覆盖），
-#    令旧门禁零改动可用。tf_plugin 的真实链接路径用的是 pip 的 site-packages/npu_bridge，与此垫片无关。
-RUN if [ ! -f /usr/local/Ascend/tfplugin/set_env.sh ]; then \
-        mkdir -p /usr/local/Ascend/tfplugin && \
-        printf '%s\n' \
-          '#!/bin/bash' \
-          '# 兼容占位：tfplugin 已由 npu_bridge 取代，环境变量由 ascend-toolkit/set_env.sh 提供' \
-          'if [ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]; then' \
-          '    source /usr/local/Ascend/ascend-toolkit/set_env.sh' \
-          'fi' \
-          > /usr/local/Ascend/tfplugin/set_env.sh; \
-    fi
 
 WORKDIR /home
 
