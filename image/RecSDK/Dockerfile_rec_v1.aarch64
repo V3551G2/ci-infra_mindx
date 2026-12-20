@@ -15,6 +15,9 @@
 #     6) 进阶瘦身: 深裁 CANN toolkit, 删除纯编译期组件 compiler/tools/python/tbe, 仅留运行期 lib64/include/
 #        bin/runtime/opp (依据: hybrids 目标为纯 C++/pybind11, 无 AscendC/TBE 编译, 见第7节)
 #     7) 移除 ccache: 全新 CI 构建无增量缓存命中, 无收益
+#     8) 门禁仅编译(不跑 NPU), 3 个 venv 均不再安装运行期算子包(rec_cust_ops/fbgemm_ascend/
+#        fbgemm_gpu/torch-npu/torch_rec_v1 wrapper), 仅留 torch(CPU)+pybind11; 依据见第10节说明,
+#        策略与同族 rec_v2 镜像(Dockerfile_rec_v2.x86_64 第197行 "门禁仅编译, 故不安装运行期算子包")一致
 FROM openeuler/openeuler:22.03-lts-sp4
 WORKDIR /tmp
 
@@ -25,6 +28,9 @@ RUN sed -i 's|http://repo.openeuler.org|https://mirrors.huaweicloud.com/openeule
 # 1.安装系统依赖（缓存此层）
 # 注：libomp-devel 为 hybrid_torchrec/embcache 的 OpenMP 编译依赖(CMake find_package(OpenMP REQUIRED))，
 #     clang-tools-extra 提供 clang-tidy（clangtidy 门禁依赖）。
+# 另：torch_rec_v1 编译链路(hybrid_torchrec/torchrec_embcache)无 MPI/OpenMPI、无 HDF5、无 tkinter 依赖，
+#     故不再安装 openmpi-devel / hdf5-devel / tk-devel（依据: 两处 CMakeLists 仅 find_package Torch/OpenMP/
+#     pybind11/Threads，源码无 hdf5/mpi/tk 引用）。
 # 健壮性修复：openEuler 源偶发 updateinfo 元数据下载失败("all mirrors were already tried")会中断构建。
 # 措施：1) 去掉多余的 dnf makecache；2) skip_if_unavailable=1 令元数据不可达的仓库被跳过而非报错；
 #       3) 加 retries/timeout；4) 外层失败重试循环，规避源瞬时抖动。
@@ -33,9 +39,9 @@ RUN set -e; ok=0; \
     for i in 1 2 3 4 5; do \
       if dnf -y -q $DNFOPT install ca-certificates && \
          dnf -y -q $DNFOPT install net-tools make wget unzip zlib-devel bzip2 bzip2-devel openssl-devel glibc-devel \
-             ncurses-devel sqlite-devel openmpi-devel \
-             readline-devel tk-devel gdbm-devel libdb-devel xz-devel libffi-devel \
-             hdf5-devel patch pciutils findutils util-linux dos2unix gcc-c++ automake autoconf \
+             ncurses-devel sqlite-devel \
+             readline-devel gdbm-devel libdb-devel xz-devel libffi-devel \
+             patch pciutils findutils util-linux dos2unix gcc-c++ automake autoconf \
              m4 perl git e2fsprogs sudo libomp-devel clang-tools-extra; then ok=1; break; fi; \
       echo "[dnf] install failed (attempt $i), retry in 20s..."; rm -rf /var/cache/dnf; sleep 20; \
     done; \
@@ -118,7 +124,8 @@ ENV CORE_TYPE=${CORE_TYPE}
 #      build_package.sh 的 hybrid-torchrec 分支也不打包 ops。ops 仅为运行期 NPU 算子执行所需，
 #      本编译门禁镜像不需要。如需 NPU 算子运行环境，请另行安装匹配的 ops 包。
 # 进阶深裁：hybrid_torchrec / torchrec_embcache 均为纯 C++/pybind11 扩展（CMake LANGUAGES CXX C），
-#      全程无 AscendC(.asc/.cce) 编译、无 msopgen/TBE 算子生成；toolkit 仅需运行期 lib64 供 torch_npu 加载。
+#      全程无 AscendC(.asc/.cce) 编译、无 msopgen/TBE 算子生成；toolkit 仅保留运行期 lib64/include/
+#      bin/runtime/opp（供 source set_env.sh 的 CANN 运行环境；本镜像第10节已不再安装 torch_npu）。
 #      故删除纯编译期子目录 compiler(AscendC/bisheng 前端)/tools(msopgen/profiler/simulator)/python(te/topi)/tbe，
 #      仅保留 lib64/include/bin/runtime/opp。裁剪前/后打印各子目录体积，便于核对收益。
 RUN ARCH=$(uname -m) && \
@@ -146,80 +153,41 @@ RUN mkdir -p ~/.pip && touch ~/.pip/pip.conf && \
 # 9.安装系统级 pip(固定25.0.1) 与 wheel（供 torchrec 编译使用）
 RUN pip3 install --quiet pip==25.0.1 wheel "setuptools<70.0.0"
 
-# 10.下载 RecSDK 包 → 创建 torch_rec_v1 的 3 个 venv → 安装 → 清理（全部在同一层，避免中间层占用空间）
+# 10.创建 torch_rec_v1 的 3 个 venv → 安装 → 清理（全部在同一层，避免中间层占用空间）
 # 3 个 venv 与 build_torchrec_compile.sh 中激活的环境一一对应:
-#   torch_v1_pt2.6.0  → torchrec 1.1.0 (torch 2.6.0 / fbgemm_gpu 1.1.0 / fbgemm_ascend 1.1.0)
-#   torch_v1_pt2.7.1  → torchrec 1.2.0 (torch 2.7.1 / fbgemm_gpu 1.2.0 / fbgemm_ascend 1.2.0 / rec_cust_ops 2.7.1)
-#   torch_v1_pt2.10.0 → torchrec 1.5.0 (torch 2.10.0 / fbgemm_gpu_cpu 1.5.0 / fbgemm_ascend 1.5.0 / rec_cust_ops 2.10.0)
-# 额外预装 pybind11 供 torchrec_embcache 编译使用，避免编译期再联网安装。
-# 下载源(方案B): gitcode.com 的 release 在 GitHub runner 上会被反爬拦截(HTTP 418 -> wget 退出码 8,
-#   与 tf_v1/tf_v2 镜像内注释所述现象一致; 换 UA/加重试均无效)。故改用同版本产物在
-#   mindcluster.obs.cn-north-4.myhuaweicloud.com 的镜像源(已逐条 range-GET 核验存在 206):
-#     torch_rec_v1 / rec_cust_ops → newRecSDK/daily/version/26.2.0/20260923.9/
-#     fbgemm_ascend               → fbgemm-ascend/daily/version/26.2.0/20260928.2/
-RUN ARCH=$(uname -m) && \
-    # === 1. 按架构下载 RecSDK 包 ===
-    if [ "$ARCH" = "x86_64" ]; then \
-        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/newRecSDK/daily/version/26.2.0/20260923.9/torch_rec_v1-26.2.0-linux_x86_64.tar.gz && \
-        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/fbgemm-ascend/daily/version/26.2.0/20260928.2/fbgemm_ascend-1.2.0-cp311-cp311-linux_x86_64.whl && \
-        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/fbgemm-ascend/daily/version/26.2.0/20260813.11/fbgemm_ascend-1.1.0-cp311-cp311-linux_x86_64.whl && \
-        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/newRecSDK/daily/version/26.2.0/20260923.9/rec_cust_ops-2.7.1-cp311-cp311-linux_x86_64.whl && \
-        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/newRecSDK/daily/version/26.2.0/20260923.9/rec_cust_ops-2.10.0-cp311-cp311-linux_x86_64.whl && \
-        wget -q "https://files.pythonhosted.org/packages/18/31/340253f1f31f86526439daba562fcd0ff9c41ccf5eebbcdb0d8a34cc38ec/fbgemm_gpu_cpu-1.5.0-cp311-cp311-manylinux_2_28_x86_64.whl" && \
-        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/fbgemm-ascend/daily/version/26.2.0/20260928.2/fbgemm_ascend-1.5.0-cp311-cp311-linux_x86_64.whl;  \
-    elif [ "$ARCH" = "aarch64" ]; then \
-        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/newRecSDK/daily/version/26.2.0/20260923.9/torch_rec_v1-26.2.0-linux_aarch64.tar.gz && \
-        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/fbgemm-ascend/daily/version/26.2.0/20260928.2/fbgemm_ascend-1.2.0-cp311-cp311-linux_aarch64.whl && \
-        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/fbgemm-ascend/daily/version/26.2.0/20260813.11/fbgemm_ascend-1.1.0-cp311-cp311-linux_aarch64.whl && \
-        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/newRecSDK/daily/version/26.2.0/20260923.9/rec_cust_ops-2.7.1-cp311-cp311-linux_aarch64.whl && \
-        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/newRecSDK/daily/version/26.2.0/20260923.9/rec_cust_ops-2.10.0-cp311-cp311-linux_aarch64.whl && \
-        wget -q "https://files.pythonhosted.org/packages/7b/eb/0e0dc3fb34ea751c709c429f453194d9a94c71d9e316becc6027a277328c/fbgemm_gpu_cpu-1.5.0-cp311-cp311-manylinux_2_28_aarch64.whl" && \
-        wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/fbgemm-ascend/daily/version/26.2.0/20260928.2/fbgemm_ascend-1.5.0-cp311-cp311-linux_aarch64.whl; \
-    else \
-        echo "Error: Unsupported architecture '$ARCH'. Only x86_64 and aarch64 are supported." && exit 1; \
-    fi && \
-    # === 2. 创建 torch_v1_pt2.6.0 (PyTorch 2.6.0 + torchrec 1.1.0 + fbgemm_ascend 1.1.0) ===
-    python3 -m venv /opt/buildtools/torch_v1_pt2.6.0 && \
+#   torch_v1_pt2.6.0  → torchrec 1.1.0 (torch 2.6.0)
+#   torch_v1_pt2.7.1  → torchrec 1.2.0 (torch 2.7.1)
+#   torch_v1_pt2.10.0 → torchrec 1.5.0 (torch 2.10.0)
+# 本门禁仅编译(不跑 NPU)，每个 venv 只需 torch(CPU, 供 find_package(Torch)/torch 头文件与 CMake 配置) + pybind11。
+# 不安装运行期算子包(策略与同族 rec_v2 镜像一致, 见 Dockerfile_rec_v2.x86_64 第197行 "门禁仅编译, 故不安装
+# fbgemm_ascend / rec_cust_ops / torchrec 等运行期算子包")。依据:
+#   1) hybrid_torchrec / torchrec_embcache 的 CMake 仅 find_package(Torch)/OpenMP/pybind11/Threads/securec,
+#      其 C++ 源码无任何 fbgemm/torch_npu/acl/ascend 引用(grep 实测为 0);
+#   2) hybrid_torchrec/install-requirements.txt 为空(wheel 无 install_requires);
+#   3) torchrec_npu 构建仅 `python3 setup.py bdist_wheel`(纯打包, 不 import torchrec/算子);
+#   4) pt2.6.0 venv 本就不装 rec_cust_ops 亦能成功编译, 佐证运行期算子包与编译无关。
+# 故移除运行期重型包:
+#   rec_cust_ops 2.7.1/2.10.0 (aarch64 wheel 各约 261~277MB, 压缩合计约省 0.5G)
+#   fbgemm_ascend 1.1.0/1.2.0/1.5.0、fbgemm_gpu/gpu_cpu、torch-npu、torch_rec_v1 wrapper(torchrec 运行期模块)
+# 额外预装 pybind11(供 torchrec_embcache 编译) 与 tensordict(torchrec 打包依赖)，避免编译期再联网安装。
+RUN python3 -m venv /opt/buildtools/torch_v1_pt2.6.0 && \
+    # === 1. 创建 torch_v1_pt2.6.0 (仅 PyTorch 2.6.0, 纯编译) ===
     /opt/buildtools/torch_v1_pt2.6.0/bin/pip install --quiet pip==25.0.1 && \
     /opt/buildtools/torch_v1_pt2.6.0/bin/pip install --quiet wheel "setuptools<70.0.0" pybind11 && \
     /opt/buildtools/torch_v1_pt2.6.0/bin/pip install --quiet torch==2.6.0+cpu --index-url https://download.pytorch.org/whl/cpu && \
-    /opt/buildtools/torch_v1_pt2.6.0/bin/pip install --quiet torch-npu==2.6.0 && \
-    /opt/buildtools/torch_v1_pt2.6.0/bin/pip install --quiet fbgemm_gpu==1.1.0+cpu --index-url https://download.pytorch.org/whl/cpu && \
-    # 26.2.0 的 torch_rec_v1 wrapper 仅支持 pt2.7/pt2.10（setup.py 对 2.6.0 直接 sys.exit），v1 门禁的 2.6.0 步骤只用 hybrid_torchrec，故此 venv 不装 wrapper
-    /opt/buildtools/torch_v1_pt2.6.0/bin/pip install --quiet /tmp/fbgemm_ascend-1.1.0*.whl && \
-    # === 3. 创建 torch_v1_pt2.7.1 (PyTorch 2.7.1 + torchrec 1.2.0 + fbgemm_ascend 1.2.0 + rec_cust_ops 2.7.1) ===
+    # === 2. 创建 torch_v1_pt2.7.1 (仅 PyTorch 2.7.1, 纯编译) ===
     python3 -m venv /opt/buildtools/torch_v1_pt2.7.1 && \
     /opt/buildtools/torch_v1_pt2.7.1/bin/pip install --quiet pip==25.0.1 && \
     /opt/buildtools/torch_v1_pt2.7.1/bin/pip install --quiet wheel "setuptools<70.0.0" "tensordict==0.12.4" pybind11 && \
     /opt/buildtools/torch_v1_pt2.7.1/bin/pip install --quiet torch==2.7.1+cpu --index-url https://download.pytorch.org/whl/cpu && \
-    /opt/buildtools/torch_v1_pt2.7.1/bin/pip install --quiet torch-npu==2.7.1.post4 && \
-    /opt/buildtools/torch_v1_pt2.7.1/bin/pip install --quiet fbgemm_gpu==1.2.0+cpu --index-url https://download.pytorch.org/whl/cpu && \
-    /opt/buildtools/torch_v1_pt2.7.1/bin/pip install --quiet --no-build-isolation /tmp/torch_rec_v1*.tar.gz && \
-    /opt/buildtools/torch_v1_pt2.7.1/bin/pip install --quiet /tmp/fbgemm_ascend-1.2.0*.whl && \
-    /opt/buildtools/torch_v1_pt2.7.1/bin/pip install --quiet /tmp/rec_cust_ops-2.7.1*.whl && \
-    # === 4. 创建 torch_v1_pt2.10.0 (PyTorch 2.10.0 + torchrec 1.5.0 + fbgemm_ascend 1.5.0 + rec_cust_ops 2.10.0) ===
+    # === 3. 创建 torch_v1_pt2.10.0 (仅 PyTorch 2.10.0, 纯编译) ===
     python3 -m venv /opt/buildtools/torch_v1_pt2.10.0 && \
     /opt/buildtools/torch_v1_pt2.10.0/bin/pip install --quiet pip==25.0.1 && \
     /opt/buildtools/torch_v1_pt2.10.0/bin/pip install --quiet wheel "setuptools<70.0.0" "tensordict==0.12.4" pybind11 && \
     /opt/buildtools/torch_v1_pt2.10.0/bin/pip install --quiet torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu && \
-    # A5(950) 使用每日构建包安装 torch_npu（pip install torch-npu==2.10.0 有兼容问题）
-    if [ "$CORE_TYPE" = "a5" ]; then \
-        wget -q https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/pta/Daily/v2.10.0/20260815.2/pytorch_v2.10.0_py311.tar.gz && \
-        tar -xzf pytorch_v2.10.0_py311.tar.gz && \
-        /opt/buildtools/torch_v1_pt2.10.0/bin/pip install --quiet torch_npu-2.10.0.post5.dev20260815-cp311-cp311-manylinux_2_28_${ARCH}.whl && \
-        rm -f pytorch_v2.10.0_py311.tar.gz torch_npu-2.10.0*.whl; \
-    else \
-        /opt/buildtools/torch_v1_pt2.10.0/bin/pip install --quiet torch-npu==2.10.0; \
-    fi && \
-    # 不预装 fbgemm-gpu：由 torch_rec_v1 sdist 嵌套拉取（1.9.0，仅依赖 numpy 不绑 torch），装完卸载并换装 PyPI 的 fbgemm-gpu-cpu 1.5.0
-    /opt/buildtools/torch_v1_pt2.10.0/bin/pip install --quiet --no-build-isolation /tmp/torch_rec_v1*.tar.gz && \
-    /opt/buildtools/torch_v1_pt2.10.0/bin/pip uninstall --quiet -y fbgemm-gpu && \
-    /opt/buildtools/torch_v1_pt2.10.0/bin/pip install --quiet /tmp/fbgemm_gpu_cpu-1.5.0*.whl && \
-    /opt/buildtools/torch_v1_pt2.10.0/bin/pip install --quiet /tmp/fbgemm_ascend-1.5.0*.whl && \
-    /opt/buildtools/torch_v1_pt2.10.0/bin/pip install --quiet /tmp/rec_cust_ops-2.10.0*.whl && \
     /opt/buildtools/torch_v1_pt2.10.0/bin/pip install --quiet pytest pytest-cov pytest-html pytest-metadata && \
     /opt/buildtools/torch_v1_pt2.10.0/bin/pip install --quiet click hypothesis pyyaml && \
-    # === 5. 清理pip缓存、venv内无用文件与临时文件 ===
+    # === 4. 清理pip缓存、venv内无用文件与临时文件 ===
     rm -rf /root/.cache/pip && \
     # 清理各venv的 __pycache__（保留 torch/include 与 torch/share/cmake 供 find_package(Torch) 使用）
     find /opt/buildtools -type d -name '__pycache__' -prune -exec rm -rf {} + && \
