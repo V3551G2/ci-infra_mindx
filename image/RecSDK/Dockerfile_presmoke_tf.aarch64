@@ -35,8 +35,9 @@
 #     (3) 驱动用户态由宿主机挂载(runs-on npu=1), 镜像内不安装/不内置 HDK
 #         (与官方 26.2.0 TF 模板一致, 仅保留 driver 的 LD_LIBRARY_PATH 兜底)。
 # 相对 26.2.0 官方 TF 模板(docker/Dockerfile.26.2.0-cann9.2.1-openEuler22.03-py3.7-tf)的裁剪:
-#   - 删除编译工具链: gcc11.2.0 源码编译(约 1.6G)与 cmake(仅 Build_TF 编译 C++ 需要; presmoke 不编译 RecSDK),
-#     hdf5/h5py/openmpi 改用系统 gcc(dnf gcc/gcc-c++)编译即可。
+#   - 删除 gcc11.2.0 源码编译(约 1.6G); hdf5/h5py/openmpi 改用系统 gcc(dnf gcc/gcc-c++)编译。
+#     官方模板的 cmake 是"源码编译3.22.6", 此处改为 dnf 安装系统 cmake(presmoke 只需要 cmake 可用,
+#     不构建 RecSDK; 但 horovod 0.22.1 会用 CMake 构建扩展, 缺失会报 "cmake: command not found" 而失败)。
 #   - 删除 tf2_env(TF2.6.5+npu_device): presmoke 仅用 tf1 whl。
 #   - 删除 tf_rec_v1 预装包: presmoke 从 Build_TF 产物安装。
 #   - 删除 openssh-server / vim; 裁剪 python 测试套件与 __pycache__。
@@ -49,7 +50,9 @@ RUN sed -i 's|http://repo.openeuler.org|https://mirrors.huaweicloud.com/openeule
     sed -i 's|http://mirrors.openeuler.org|https://mirrors.huaweicloud.com/openeuler|g' /etc/yum.repos.d/*.repo
 
 # 1.安装系统依赖（缓存此层）
-# 说明: 保留 gcc/gcc-c++/make 用于编译 hdf5/h5py/openmpi; 不需要 ccache(编译增量)、vim、openssh-server(双机训练)。
+# 说明: 保留 gcc/gcc-c++/make 用于编译 hdf5/h5py/openmpi; cmake 供 horovod 0.22.1 构建扩展使用;
+#       hostname/gawk 供 presmoke 运行脚本 run_presmoke_tf.sh 的 `hostname -I | awk` 使用;
+#       不需要 ccache(编译增量)、vim、openssh-server(双机训练)。
 # 健壮性修复：openEuler 源偶发 updateinfo 元数据下载失败("all mirrors were already tried")会中断构建。
 # 措施：1) 去掉多余的 dnf makecache；2) skip_if_unavailable=1 令元数据不可达的仓库被跳过而非报错；
 #       3) 加 retries/timeout；4) 外层失败重试循环，规避源瞬时抖动。
@@ -61,7 +64,8 @@ RUN set -e; ok=0; \
              ncurses-devel openssh-clients sqlite-devel \
              readline-devel tk-devel gdbm-devel libdb-devel xz-devel libffi-devel \
              hdf5-devel patch pciutils findutils util-linux dos2unix gcc gcc-c++ automake autoconf \
-             m4 perl git e2fsprogs sudo; then ok=1; break; fi; \
+             m4 perl git e2fsprogs sudo \
+             cmake hostname gawk; then ok=1; break; fi; \
       echo "[dnf] install failed (attempt $i), retry in 20s..."; rm -rf /var/cache/dnf; sleep 20; \
     done; \
     [ "$ok" = "1" ] || { echo "[dnf] gave up after 5 attempts"; exit 1; }; \
