@@ -56,12 +56,15 @@ FROM openeuler/openeuler:22.03-lts-sp4 AS gcc11builder
 WORKDIR /tmp
 RUN sed -i 's|http://repo.openeuler.org|https://mirrors.huaweicloud.com/openeuler|g' /etc/yum.repos.d/*.repo && \
     sed -i 's|http://mirrors.openeuler.org|https://mirrors.huaweicloud.com/openeuler|g' /etc/yum.repos.d/*.repo
-# gcc 源码编译所需依赖(含 contrib/download_prerequisites 解压 gmp/mpfr/mpc/isl 所需的 tar/bzip2/gzip)
+# gcc 源码编译所需依赖:
+#   - contrib/download_prerequisites 解压 gmp/mpfr/mpc/isl 需要 tar/bzip2/gzip/xz;
+#   - gcc 的 configure/make/build 脚本依赖 cmp/diff(diffutils)、find(findutils)、awk(gawk)、perl;
+#     缺 cmp 会导致 move-if-change/s-tm-texi 失败进而 `make install` 报 Error 2(见上一轮构建日志)。
 RUN set -e; ok=0; \
     DNFOPT="--setopt=skip_if_unavailable=1 --setopt=retries=5 --setopt=timeout=60"; \
     for i in 1 2 3 4 5; do \
       if dnf -y -q $DNFOPT install ca-certificates && \
-         dnf -y -q $DNFOPT install wget tar bzip2 gzip xz make m4 gcc gcc-c++ zlib-devel; then ok=1; break; fi; \
+         dnf -y -q $DNFOPT install wget tar bzip2 gzip xz make m4 gcc gcc-c++ zlib-devel diffutils findutils gawk perl; then ok=1; break; fi; \
       echo "[dnf] builder install failed (attempt $i), retry in 20s..."; rm -rf /var/cache/dnf; sleep 20; \
     done; \
     [ "$ok" = "1" ] || { echo "[dnf] builder gave up after 5 attempts"; exit 1; }; \
