@@ -35,19 +35,67 @@
 #     (3) 驱动用户态由宿主机挂载(runs-on npu=1), 镜像内不安装/不内置 HDK
 #         (与官方 26.2.0 TF 模板一致, 仅保留 driver 的 LD_LIBRARY_PATH 兜底)。
 # 相对 26.2.0 官方 TF 模板(docker/Dockerfile.26.2.0-cann9.2.1-openEuler22.03-py3.7-tf)的裁剪:
-#   - 删除 gcc11.2.0 源码编译(约 1.6G); hdf5/h5py/openmpi 改用系统 gcc(dnf gcc/gcc-c++)编译。
+#   - 最终镜像不保留 gcc11.2.0 工具链(约 1.6G); hdf5/h5py/openmpi 改用系统 gcc(dnf gcc/gcc-c++)编译。
+#     但 Build_TF(gcc11.2.0) 产物 mxrec_pybind*.so 需要 libstdc++ 的 GLIBCXX_3.4.29, 而 openEuler 22.03
+#     仅提供 gcc10.3(libstdc++ 6.0.28, 最高 GLIBCXX_3.4.28)且无 gcc11 包, 故用「多阶段构建」:
+#     builder 阶段源码编译 gcc11.2.0, 仅把 libstdc++.so.6.0.29(及 libgcc_s.so.1)拷入最终镜像
+#     (见下方 gcc11builder 阶段), 既满足运行需求又不把整套 gcc 带进运行镜像。
 #     官方模板的 cmake 是"源码编译3.22.6", 此处改为 dnf 安装系统 cmake(presmoke 只需要 cmake 可用,
 #     不构建 RecSDK; 但 horovod 0.22.1 会用 CMake 构建扩展, 缺失会报 "cmake: command not found" 而失败)。
 #   - 删除 tf2_env(TF2.6.5+npu_device): presmoke 仅用 tf1 whl。
 #   - 删除 tf_rec_v1 预装包: presmoke 从 Build_TF 产物安装。
 #   - 删除 openssh-server / vim; 裁剪 python 测试套件与 __pycache__。
 # =============================================================================
+
+# =============================================================================
+# 【多阶段·构建阶段 gcc11builder】仅用于产出 gcc11 的运行时库(libstdc++ / libgcc_s)。
+#   最终运行镜像不保留本阶段内容, 只通过下方 COPY --from 取 libstdc++.so.6.0.29 + libgcc_s.so.1。
+#   编译方式与同仓 Dockerfile_tf_v1.aarch64 / Dockerfile_ut_python.x86_64 / Dockerfile_rec_v2.x86_64 一致。
+#   只会拷贝到: /usr/local/gcc11.2.0/lib64/libstdc++.so.6.0.29 与 /usr/local/gcc11.2.0/lib64/libgcc_s.so.1（见下方 1.0 节）
+FROM openeuler/openeuler:22.03-lts-sp4 AS gcc11builder
+WORKDIR /tmp
+RUN sed -i 's|http://repo.openeuler.org|https://mirrors.huaweicloud.com/openeuler|g' /etc/yum.repos.d/*.repo && \
+    sed -i 's|http://mirrors.openeuler.org|https://mirrors.huaweicloud.com/openeuler|g' /etc/yum.repos.d/*.repo
+# gcc 源码编译所需依赖(含 contrib/download_prerequisites 解压 gmp/mpfr/mpc/isl 所需的 tar/bzip2/gzip)
+RUN set -e; ok=0; \
+    DNFOPT="--setopt=skip_if_unavailable=1 --setopt=retries=5 --setopt=timeout=60"; \
+    for i in 1 2 3 4 5; do \
+      if dnf -y -q $DNFOPT install ca-certificates && \
+         dnf -y -q $DNFOPT install wget tar bzip2 gzip xz make m4 gcc gcc-c++ zlib-devel; then ok=1; break; fi; \
+      echo "[dnf] builder install failed (attempt $i), retry in 20s..."; rm -rf /var/cache/dnf; sleep 20; \
+    done; \
+    [ "$ok" = "1" ] || { echo "[dnf] builder gave up after 5 attempts"; exit 1; }; \
+    dnf clean all && rm -rf /var/cache/dnf
+RUN wget -q https://mirrors.huaweicloud.com/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz && \
+    tar -zxf gcc-11.2.0.tar.gz && \
+    cd gcc-11.2.0 && \
+    # 修复 download_prerequisites 脚本中 tar 解压的 owner 问题（容器内 root 需 --no-same-owner）
+    sed -i "246s/tar -xf \"\${ar}\"/tar --no-same-owner -xf \"\${ar}\"/" contrib/download_prerequisites && \
+    ./contrib/download_prerequisites && \
+    ./configure --enable-languages=c,c++ --disable-multilib --with-system-zlib --disable-bootstrap --prefix=/usr/local/gcc11.2.0 > /dev/null && \
+    make -j $(nproc) && make install && \
+    # 仅挑选运行所需的 gcc11 运行时库, 供最终镜像 COPY --from 取用(不带整套 gcc 工具链)
+    mkdir -p /opt/gcc11rt/lib64 && \
+    cp -a /usr/local/gcc11.2.0/lib64/libstdc++.so.6.0.29 /usr/local/gcc11.2.0/lib64/libgcc_s.so.1 /opt/gcc11rt/lib64/
+
+# =============================================================================
+# 【最终运行镜像】
 FROM openeuler/openeuler:22.03-lts-sp4
 WORKDIR /tmp
 
 # 替换 OpenEuler 官方源为华为云镜像（用户可根据需要修改）
 RUN sed -i 's|http://repo.openeuler.org|https://mirrors.huaweicloud.com/openeuler|g' /etc/yum.repos.d/*.repo && \
     sed -i 's|http://mirrors.openeuler.org|https://mirrors.huaweicloud.com/openeuler|g' /etc/yum.repos.d/*.repo
+
+# 1.0 引入 gcc11 的 libstdc++（GLIBCXX_3.4.29）
+#    Build_TF(gcc11.2.0) 产物 mxrec_pybind.cpython-37m-aarch64-linux-gnu.so 依赖 GLIBCXX_3.4.29;
+#    openEuler 22.03 系统 libstdc++(gcc10.3) 最高只到 GLIBCXX_3.4.28, 运行时报
+#      "/usr/lib64/libstdc++.so.6: version `GLIBCXX_3.4.29' not found"。
+#    从 gcc11builder 阶段仅取 libstdc++.so.6.0.29 + libgcc_s.so.1, 并建立 soname 软链, 置于 LD_LIBRARY_PATH
+#    前部, 使动态加载器优先解析到 gcc11 库(不把整套 gcc 工具链(~1.6G)带进运行镜像)。
+COPY --from=gcc11builder /opt/gcc11rt/lib64/ /usr/local/gcc11.2.0/lib64/
+RUN ln -sf libstdc++.so.6.0.29 /usr/local/gcc11.2.0/lib64/libstdc++.so.6
+ENV LD_LIBRARY_PATH=/usr/local/gcc11.2.0/lib64:$LD_LIBRARY_PATH
 
 # 1.安装系统依赖（缓存此层）
 # 说明: 保留 gcc/gcc-c++/make 用于编译 hdf5/h5py/openmpi; cmake 供 horovod 0.22.1 构建扩展使用;
