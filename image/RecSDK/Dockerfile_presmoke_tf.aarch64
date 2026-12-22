@@ -1,0 +1,224 @@
+# RecSDK TF 预冒烟任务镜像 (PreSmoke_TF)
+#   执行入口: .gitcode/workflows/.presmoke_TF.yml -> build/run_presmoke_tf.sh
+#   目标架构: aarch64 (ARM)   目标芯片: a2(910b)/a3/a5, 通过 --build-arg CORE_TYPE 指定, 默认 a2
+#   操作系统与架构: openEuler 22.03 (lts-sp4) + aarch64
+#
+# =============================================================================
+# base OS 说明 —— 同时解决 old-image 的 GLIBC_2.32 兼容问题
+#   旧 presmoke 镜像: swr.cn-north-4.myhuaweicloud.com/ascend-mindx/mindxrec_arm:recsdk_tf_v1_ci_arm_centos
+#                    (CentOS 7 系, glibc 2.17)
+#   Build_TF 产物已在 openEuler 22.03(glibc 2.34)上编译, 其
+#     .../mx_rec/libasc/mxrec_pybind.cpython-37m-aarch64-linux-gnu.so 依赖 GLIBC_2.32;
+#   在旧镜像里运行时报:
+#     ImportError: /lib64/libc.so.6: version `GLIBC_2.32' not found
+#       (required by .../mxrec_pybind.cpython-37m-aarch64-linux-gnu.so)
+#     (实测: job 96b6d7f888384fd190e0294245bbd544, 步骤 "execute presmoke")
+#   → 运行镜像必须提供 glibc >= 2.32; CentOS 7 只有 2.17, 无法满足。
+#     故 base 对齐到 openEuler 22.03-lts-sp4 (glibc 2.34), 与同仓 Build_TF 镜像
+#     (image/RecSDK/Dockerfile_tf_v1.aarch64) 的 base 保持一致。
+#     依据(PR #3458): Build_TF 的旧镜像是 CentOS 7 系, 因 SDK 26.2.0 的 TF 模板仅有
+#     openEuler22.03 与 ubuntu20.04 两版、aarch64 门禁对应 openEuler, 故新镜像对齐 openEuler 22.03;
+#     本 presmoke 镜像需要能加载 Build_TF 的产物, 因此同样对齐到 openEuler 22.03。
+# =============================================================================
+# 依赖识别(先定位入口 .presmoke_TF.yml, 再读 run_presmoke_tf.sh 与官方 26.2.0 TF Dockerfile)
+#   .presmoke_TF.yml 在 [self-hosted, default, npu=1] 上用本镜像执行:
+#     source /etc/profile; python3 --version; pip3 --version
+#     git clone .../RecSDK_examples (develop_examples_and_tools)
+#     cd build && bash run_presmoke_tf.sh $WORKSPACE
+#   run_presmoke_tf.sh 实际动作:
+#     pip3 install <Build_TF 产物>/mindxsdk-mxrec/tf1_whl/mx_rec-*.whl --force-reinstall   ← 用系统 python3
+#     cp .../tf_rec_v1_examples/demo/little_demo
+#     source /usr/local/Ascend/ascend-toolkit/set_env.sh ; bash run.sh main.py $IP        ← mpirun 跑 NPU 用例
+#   结论: presmoke = TF1 运行环境 + NPU 执行环境
+#     (1) 系统 python3.7.5: tensorflow1.15 + npu_bridge(+h5py/horovod/mpi4py/tf_slim/protobuf==3.20.3);
+#     (2) openmpi(mpirun) 与 CANN toolkit + a2(910b) ops(用于运行真实 NPU 算子);
+#     (3) 驱动用户态由宿主机挂载(runs-on npu=1), 镜像内不安装/不内置 HDK
+#         (与官方 26.2.0 TF 模板一致, 仅保留 driver 的 LD_LIBRARY_PATH 兜底)。
+# 相对 26.2.0 官方 TF 模板(docker/Dockerfile.26.2.0-cann9.2.1-openEuler22.03-py3.7-tf)的裁剪:
+#   - 删除编译工具链: gcc11.2.0 源码编译(约 1.6G)与 cmake(仅 Build_TF 编译 C++ 需要; presmoke 不编译 RecSDK),
+#     hdf5/h5py/openmpi 改用系统 gcc(dnf gcc/gcc-c++)编译即可。
+#   - 删除 tf2_env(TF2.6.5+npu_device): presmoke 仅用 tf1 whl。
+#   - 删除 tf_rec_v1 预装包: presmoke 从 Build_TF 产物安装。
+#   - 删除 openssh-server / vim; 裁剪 python 测试套件与 __pycache__。
+# =============================================================================
+FROM openeuler/openeuler:22.03-lts-sp4
+WORKDIR /tmp
+
+# 替换 OpenEuler 官方源为华为云镜像（用户可根据需要修改）
+RUN sed -i 's|http://repo.openeuler.org|https://mirrors.huaweicloud.com/openeuler|g' /etc/yum.repos.d/*.repo && \
+    sed -i 's|http://mirrors.openeuler.org|https://mirrors.huaweicloud.com/openeuler|g' /etc/yum.repos.d/*.repo
+
+# 1.安装系统依赖（缓存此层）
+# 说明: 保留 gcc/gcc-c++/make 用于编译 hdf5/h5py/openmpi; 不需要 ccache(编译增量)、vim、openssh-server(双机训练)。
+# 健壮性修复：openEuler 源偶发 updateinfo 元数据下载失败("all mirrors were already tried")会中断构建。
+# 措施：1) 去掉多余的 dnf makecache；2) skip_if_unavailable=1 令元数据不可达的仓库被跳过而非报错；
+#       3) 加 retries/timeout；4) 外层失败重试循环，规避源瞬时抖动。
+RUN set -e; ok=0; \
+    DNFOPT="--setopt=skip_if_unavailable=1 --setopt=retries=5 --setopt=timeout=60"; \
+    for i in 1 2 3 4 5; do \
+      if dnf -y -q $DNFOPT install ca-certificates && \
+         dnf -y -q $DNFOPT install net-tools make wget unzip zlib-devel bzip2 bzip2-devel openssl-devel \
+             ncurses-devel openssh-clients sqlite-devel \
+             readline-devel tk-devel gdbm-devel libdb-devel xz-devel libffi-devel \
+             hdf5-devel patch pciutils findutils util-linux dos2unix gcc gcc-c++ automake autoconf \
+             m4 perl git e2fsprogs sudo; then ok=1; break; fi; \
+      echo "[dnf] install failed (attempt $i), retry in 20s..."; rm -rf /var/cache/dnf; sleep 20; \
+    done; \
+    [ "$ok" = "1" ] || { echo "[dnf] gave up after 5 attempts"; exit 1; }; \
+    dnf clean all && rm -rf /var/cache/dnf
+
+# 2.安装python3.7.5（下载→编译→清理在同一层）
+# openEuler 22.03 自带 python3.9, 但 TF1.15 需 python3.7, 故源码编译到 /usr/local/python3.7.5。
+RUN wget -q https://mirrors.huaweicloud.com/python/3.7.5/Python-3.7.5.tar.xz && \
+    tar -xf /tmp/Python-3.7.5.tar.xz && \
+    cd Python-3.7.5 && \
+    mkdir -p build && cd build && \
+    ../configure --enable-shared --prefix=/usr/local/python3.7.5 > /dev/null && \
+    make -j $(nproc) && make install && \
+    rm -rf /tmp/Python-3.7.5* && \
+    # 裁剪python标准库：删测试套件/IDLE演示等（保留 ensurepip，venv 创建依赖它）
+    rm -rf /usr/local/python3.7.5/lib/python3.7/test /usr/local/python3.7.5/lib/python3.7/idlelib /usr/local/python3.7.5/lib/python3.7/turtledemo && \
+    find /usr/local/python3.7.5 -type d -name '__pycache__' -prune -exec rm -rf {} + && \
+    ldconfig
+
+ENV PATH=/usr/local/python3.7.5/bin:$PATH \
+    LD_LIBRARY_PATH=/usr/local/python3.7.5/lib:$LD_LIBRARY_PATH
+
+# 兜底：写入 /etc/profile.d，确保登录 shell(工作流会 source /etc/profile)下 LD_LIBRARY_PATH 不丢失
+RUN echo 'export LD_LIBRARY_PATH=/usr/local/python3.7.5/lib:$LD_LIBRARY_PATH' > /etc/profile.d/python375.sh
+
+# 不覆盖 /usr/bin/python3 与 /usr/bin/pip3：dnf/yum 的 shebang 依赖系统 python3(3.9)，覆盖会导致包管理器失效
+# python3.7.5 已通过上方 ENV PATH 前置，交互式 python3/pip3 仍解析到 3.7.5；此处仅补齐系统不存在的简写命令
+RUN ln -sf /usr/local/python3.7.5/bin/python3 /usr/bin/python && \
+    ln -sf /usr/local/python3.7.5/bin/pip3 /usr/bin/pip
+
+# 3.安装 hdf5 和 h5py（下载→编译→清理在同一层）
+# TF1.15 依赖 h5py；h5py 无 aarch64 的 py37 manylinux 轮子，需针对 hdf5-1.10.5 源码编译。
+RUN wget -q https://support.hdfgroup.org/ftp/HDF5/releases/hdf5-1.10/hdf5-1.10.5/src/hdf5-1.10.5.tar.gz && \
+    tar -zxf hdf5-1.10.5.tar.gz && \
+    cd hdf5-1.10.5 && \
+    ./configure --prefix=/usr/local/hdf5 --enable-shared --enable-hl > /dev/null && \
+    make -j $(nproc) && make install && cd .. && rm -rf hdf5-1.10.5*
+
+RUN echo "/usr/local/hdf5/lib" > /etc/ld.so.conf.d/hdf5.conf && ldconfig
+ENV HDF5_DIR=/usr/local/hdf5 \
+    PATH=/usr/local/hdf5/bin:$PATH
+
+ENV CPATH=/usr/local/hdf5/include/:/usr/local/hdf5/lib/
+ENV LD_LIBRARY_PATH=/usr/local/hdf5/lib/:$LD_LIBRARY_PATH
+
+RUN ARCH=$(uname -m) && \
+    if [ "$ARCH" = "x86_64" ]; then \
+        mkdir -p /usr/lib/x86_64-linux-gnu && \
+        ln -s /usr/local/hdf5/lib/libhdf5.so /usr/lib/x86_64-linux-gnu/libhdf5.so && \
+        ln -s /usr/local/hdf5/lib/libhdf5_hl.so /usr/lib/x86_64-linux-gnu/libhdf5_hl.so; \
+    else \
+        mkdir -p /usr/lib/aarch64-linux-gnu && \
+        ln -s /usr/local/hdf5/lib/libhdf5.so /usr/lib/aarch64-linux-gnu/libhdf5.so && \
+        ln -s /usr/local/hdf5/lib/libhdf5_hl.so /usr/lib/aarch64-linux-gnu/libhdf5_hl.so; \
+    fi
+
+RUN wget -q https://github.com/h5py/h5py/archive/refs/tags/3.1.0.zip -O h5py-3.1.0.zip && \
+    mkdir -p /tmp/wheels && \
+    pip3.7 install --quiet -U pip && \
+    pip3.7 install --quiet "Cython<3" wheel && \
+    unzip h5py-3.1.0.zip && \
+    cd h5py-3.1.0 && \
+    HDF5_DIR=/usr/local/hdf5 python3.7 setup.py bdist_wheel -v && \
+    cp dist/*.whl /tmp/wheels/ && \
+    pip3.7 install --quiet /tmp/wheels/h5py-3.1.0-*.whl -v && \
+    cd .. && rm -rf h5py-3.1.0*
+
+# 4.编译安装 openmpi（presmoke 的 little_demo 通过 mpirun 启动）
+# 源码编译到固定前缀 /usr/local/openmpi，保证 mpirun/mpicc 路径确定
+RUN wget -q https://download.open-mpi.org/release/open-mpi/v4.1/openmpi-4.1.5.tar.gz && \
+    tar -zxf openmpi-4.1.5.tar.gz && \
+    cd openmpi-4.1.5 && \
+    ./configure --enable-orterun-prefix-by-default --prefix=/usr/local/openmpi CFLAGS="-fPIC" CXXFLAGS="-fPIC" > /dev/null && \
+    make -j $(nproc) && make install && cd .. && \
+    rm -rf openmpi-4.1.5*
+
+RUN echo "/usr/local/openmpi/lib" > /etc/ld.so.conf.d/openmpi.conf && ldconfig
+
+ENV LD_LIBRARY_PATH=/usr/local/openmpi/lib:$LD_LIBRARY_PATH \
+    PATH=/usr/local/openmpi/bin:$PATH
+
+# 5.设置驱动路径环境变量（驱动用户态由宿主机在运行期挂载，此处仅做 LD_LIBRARY_PATH 兜底）
+ARG ASCEND_BASE=/usr/local/Ascend
+ENV LD_LIBRARY_PATH=$ASCEND_BASE/driver/lib64:$ASCEND_BASE/driver/lib64/common:$ASCEND_BASE/driver/lib64/driver:$LD_LIBRARY_PATH
+
+# 6.定义目标核心类型 (a2/a3/a5)，构建时通过 --build-arg CORE_TYPE=a2 指定
+ARG CORE_TYPE=a2
+ENV CORE_TYPE=${CORE_TYPE}
+
+# 7.下载并安装 CANN toolkit + a2(910b) ops（同一层下载→安装→清理）
+# presmoke 需运行真实 NPU 算子, 故保留 ops 包(与 26.2.0 官方 TF 模板一致)。
+# 不内置 Ascend HDK 驱动用户态: presmoke 跑在 npu=1 的 runner 上, 由宿主机挂载 driver。
+RUN ARCH=$(uname -m) && \
+    TOOLKIT_URL_PREFIX="https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.2.1" && \
+    TOOLKIT_SUFFIX="9.2.1_linux-${ARCH}.run" && \
+    TOOLKIT_URL="${TOOLKIT_URL_PREFIX}/Ascend-cann-toolkit_${TOOLKIT_SUFFIX}" && \
+    case "${CORE_TYPE}" in \
+      a2|A2) OPS_URL="${TOOLKIT_URL_PREFIX}/Ascend-cann-910b-ops_${TOOLKIT_SUFFIX}" ;; \
+      a3|A3) OPS_URL="${TOOLKIT_URL_PREFIX}/Ascend-cann-A3-ops_${TOOLKIT_SUFFIX}" ;; \
+      a5|A5) OPS_URL="${TOOLKIT_URL_PREFIX}/Ascend-cann-950-ops_${TOOLKIT_SUFFIX}" ;; \
+      *) echo "ERROR: Unknown CORE_TYPE=${CORE_TYPE}, must be a2/a3/a5"; exit 1 ;; \
+    esac && \
+    wget -q "$TOOLKIT_URL" && wget -q "$OPS_URL" && \
+    chmod +x Ascend-cann-toolkit_*.run && \
+    bash Ascend-cann-toolkit_9.2.1*.run --quiet --install && \
+    chmod +x Ascend-cann-*ops*.run && \
+    bash Ascend-cann-*ops*.run --quiet --install && \
+    rm -f Ascend-cann-*.run
+
+# 7.1 兜底: 让 CANN 环境对工作流 shell 前置生效
+# .presmoke_TF.yml 中仅 `source /etc/profile`; run_presmoke_tf.sh 内 `pip3 install mx_rec` 发生在 source
+# ascend-toolkit/set_env.sh 之前, 注册算子需要 ASCEND_OPP_PATH, 故写入 profile.d 保证前置生效。
+RUN echo '. /usr/local/Ascend/ascend-toolkit/set_env.sh' > /etc/profile.d/ascend_toolkit.sh
+
+# 8.配置python源
+RUN mkdir -p ~/.pip && touch ~/.pip/pip.conf && \
+    echo "[global]" > ~/.pip/pip.conf && \
+    echo "trusted-host=mirrors.aliyun.com" >> ~/.pip/pip.conf && \
+    echo "index-url=https://mirrors.aliyun.com/pypi/simple/" >> ~/.pip/pip.conf && \
+    echo "timeout=200" >> ~/.pip/pip.conf
+
+# 9.0 内置 gitcode 依赖 wheel（npu_bridge, aarch64）
+#   gitcode release 在 GitHub runner 上返回 HTTP 418(反爬), aarch64 版原文件随构建上下文内置(见 wheels/)。
+#   来源: https://gitcode.com/cann/tensorflow/releases/download/tfa_v0.0.48_9.0.0/
+COPY wheels/npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl /tmp/wheels/
+
+# 9.安装系统级 TF1 运行环境（下载→安装→清理在同一层）
+# presmoke 用系统 python(非 venv): run_presmoke_tf.sh 执行 `pip3 install mx_rec-*.whl --force-reinstall`,
+# 需系统 site-packages 中已具备 tensorflow1.15 + npu_bridge + horovod 等, 避免安装 mx_rec 时被重装/缺失。
+RUN ARCH=$(uname -m) && \
+    if [ "$ARCH" != "aarch64" ]; then echo "Error: only aarch64 supported"; exit 1; fi && \
+    # === 1. 下载 TF 包 ===
+    wget -q https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/MindX/OpenSource/python/packages/tensorflow-1.15.0-cp37-cp37m-manylinux2014_aarch64.whl && \
+    # === 2. 系统 pip 安装 TF1.15 + npu_bridge + h5py 及运行依赖 ===
+    pip3.7 install --quiet -U pip && \
+    pip3.7 install --quiet /tmp/wheels/h5py-3.1.0-*.whl && \
+    pip3.7 install --quiet tensorflow-1.15.0-cp37-cp37m-manylinux2014_aarch64.whl && \
+    pip3.7 install --quiet /tmp/wheels/npu_bridge-1.15.0-py3-none-manylinux2014_aarch64.whl && \
+    # horovod 0.22.1 构建时 setup_requires=完整 require_list(cloudpickle/psutil/pyyaml/cffi);
+    # 预装全部运行期依赖, 令 fetch_build_eggs 直接命中, 不触发已废弃的 easy_install(py3.7 下会 SyntaxError)。
+    # protobuf: TF1.15 仅要求 >=3.6.1, py3.7 下 pip 会装 4.x 导致 import tensorflow 失败, 官方固定 3.20.3。
+    pip3.7 install --quiet tf_slim mpi4py cffi cloudpickle psutil pyyaml protobuf==3.20.3 && \
+    HOROVOD_WITH_MPI=1 HOROVOD_WITH_TENSORFLOW=1 pip3.7 install --quiet horovod==0.22.1 --no-cache-dir && \
+    pip3.7 install --quiet packaging numpy && \
+    # === 3. 清理pip缓存、__pycache__ 与所有下载的临时文件(保留 TF 完整包, 勿裁剪 keras 等运行必需模块)===
+    rm -rf /root/.cache/pip && \
+    find /usr/local/python3.7.5 -type d -name '__pycache__' -prune -exec rm -rf {} + && \
+    rm -rf /tmp/*
+
+WORKDIR /home
+
+# 设置脚本所需变量值
+ENV ASCEND_SOFTWARE_NAME="RecSDK"
+ENV ASCEND_SOFTWARE_VERSION="26.2.0"
+
+COPY scripts/banner.sh /usr/local/bin/banner.sh
+RUN chmod +x /usr/local/bin/banner.sh
+
+ENTRYPOINT ["/usr/local/bin/banner.sh"]
+CMD ["/bin/bash"]
