@@ -268,7 +268,10 @@ RUN ARCH=$(uname -m) && \
     # protobuf: TF1.15 仅要求 >=3.6.1, py3.7 下 pip 会装 4.x 导致 import tensorflow 失败, 官方固定 3.20.3。
     pip3.7 install --quiet tf_slim mpi4py cffi cloudpickle psutil pyyaml protobuf==3.20.3 && \
     HOROVOD_WITH_MPI=1 HOROVOD_WITH_TENSORFLOW=1 pip3.7 install --quiet horovod==0.22.1 --no-cache-dir && \
-    pip3.7 install --quiet packaging numpy && \
+    # mx_rec 运行时依赖(与 build/build_wrapper/tf_rec_v1/resources/requirements.txt 对齐):
+    #   wheel 的 setup.py 未声明 install_requires, pip 安装 mx_rec 不会自动带出这些依赖, 必须镜像预装。
+    #   mx_rec/graph/slicers.py 顶层 `import pandas`, 缺失即 ModuleNotFoundError: No module named 'pandas'。
+    pip3.7 install --quiet packaging numpy pandas decorator sympy pathlib2 scipy requests easydict attrs && \
     # === 3. 清理pip缓存、__pycache__ 与所有下载的临时文件(保留 TF 完整包, 勿裁剪 keras 等运行必需模块)===
     rm -rf /root/.cache/pip && \
     find /usr/local/python3.7.5 -type d -name '__pycache__' -prune -exec rm -rf {} + && \
