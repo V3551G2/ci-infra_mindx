@@ -48,8 +48,9 @@
 # =============================================================================
 
 # =============================================================================
-# 【多阶段·构建阶段 gcc11builder】仅用于产出 gcc11 的运行时库(libstdc++ / libgcc_s)。
-#   最终运行镜像不保留本阶段内容, 只通过下方 COPY --from 取 libstdc++.so.6.0.29 + libgcc_s.so.1。
+# 【多阶段·构建阶段 gcc11builder】仅用于产出 gcc11 的运行时库(libstdc++ / libgcc_s / libgomp 等)。
+#   最终运行镜像不保留本阶段内容, 只通过下方 COPY --from 取 gcc11 的 lib64 运行库
+#   (libstdc++.so.6.0.29 + libgcc_s.so.1 + libgomp.so.1 等; libgomp 是 run.sh 的判定依据, 见下)。
 #   编译方式与同仓 Dockerfile_tf_v1.aarch64 / Dockerfile_ut_python.x86_64 / Dockerfile_rec_v2.x86_64 一致。
 #   只会拷贝到: /usr/local/gcc11.2.0/lib64/libstdc++.so.6.0.29 与 /usr/local/gcc11.2.0/lib64/libgcc_s.so.1（见下方 1.0 节）
 FROM openeuler/openeuler:22.03-lts-sp4 AS gcc11builder
@@ -77,9 +78,14 @@ RUN wget -q https://mirrors.huaweicloud.com/gnu/gcc/gcc-11.2.0/gcc-11.2.0.tar.gz
     ./contrib/download_prerequisites && \
     ./configure --enable-languages=c,c++ --disable-multilib --with-system-zlib --disable-bootstrap --prefix=/usr/local/gcc11.2.0 > /dev/null && \
     make -j $(nproc) && make install && \
-    # 仅挑选运行所需的 gcc11 运行时库, 供最终镜像 COPY --from 取用(不带整套 gcc 工具链)
+    # 仅挑选运行所需的 gcc11 运行时库, 供最终镜像 COPY --from 取用(不带整套 gcc 工具链)。
+    # ★关键(根因): 演示脚本 run.sh 用 `-f /usr/local/gcc11.2.0/lib64/libgomp.so.1` 判定是否预加载
+    #   gcc11 的 libstdc++; 原来只拷了 libstdc++.so.6.0.29 + libgcc_s.so.1, 缺 libgomp.so.1,
+    #   导致 run.sh 走 else 分支预加载系统 libstdc++.so.6(gcc10.3, 最高 GLIBCXX_3.4.28),
+    #   从而复现 "GLIBCXX_3.4.29 not found"。此处整体拷贝 gcc11 lib64 下的 lib*.so*(含软链),
+    #   既补上 libgomp.so.1, 也顺带修正原 cp 中 libgcc_s.so.1 的路径(应在 lib64 目录下)。
     mkdir -p /opt/gcc11rt/lib64 && \
-    cp -a /usr/local/gcc11.2.0/lib64/libstdc++.so.6.0.29 /usr/local/gcc11.2.0/lib64/libgcc_s.so.1 /opt/gcc11rt/lib64/
+    cp -a /usr/local/gcc11.2.0/lib64/lib*.so* /opt/gcc11rt/lib64/
 
 # =============================================================================
 # 【最终运行镜像】
@@ -94,8 +100,10 @@ RUN sed -i 's|http://repo.openeuler.org|https://mirrors.huaweicloud.com/openeule
 #    Build_TF(gcc11.2.0) 产物 mxrec_pybind.cpython-37m-aarch64-linux-gnu.so 依赖 GLIBCXX_3.4.29;
 #    openEuler 22.03 系统 libstdc++(gcc10.3) 最高只到 GLIBCXX_3.4.28, 运行时报
 #      "/usr/lib64/libstdc++.so.6: version `GLIBCXX_3.4.29' not found"。
-#    从 gcc11builder 阶段仅取 libstdc++.so.6.0.29 + libgcc_s.so.1, 并建立 soname 软链, 置于 LD_LIBRARY_PATH
-#    前部, 使动态加载器优先解析到 gcc11 库(不把整套 gcc 工具链(~1.6G)带进运行镜像)。
+#    从 gcc11builder 阶段取 libstdc++.so.6.0.29 + libgcc_s.so.1 + libgomp.so.1 等, 建立 soname 软链,
+#    置于 LD_LIBRARY_PATH 前部, 使动态加载器优先解析到 gcc11 库(不把整套 gcc 工具链(~1.6G)带进运行镜像)。
+#    ★注意 libgomp.so.1 必须存在: run.sh 用 `-f /usr/local/gcc11.2.0/lib64/libgomp.so.1` 判定
+#      是否 LD_PRELOAD gcc11 的 libstdc++; 缺失时会回退预加载系统 libstdc++.so.6 → GLIBCXX_3.4.29 报错。
 COPY --from=gcc11builder /opt/gcc11rt/lib64/ /usr/local/gcc11.2.0/lib64/
 RUN ln -sf libstdc++.so.6.0.29 /usr/local/gcc11.2.0/lib64/libstdc++.so.6
 ENV LD_LIBRARY_PATH=/usr/local/gcc11.2.0/lib64:$LD_LIBRARY_PATH
