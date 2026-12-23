@@ -22,8 +22,9 @@
 #     - torchrec/run.sh: 编译 custom OPP 算子(cust_op/ascendc_op/ai_core_op/<op>/v220,
 #                        运行期用 gcc/cmake/CANN ascendc), 写 $ASCEND_OPP_PATH/vendors/config.ini, 用 venv 的 pytest 跑用例
 #   结论: presmoke = torchrec 运行/编译环境
-#     (1) 仅需 venv /opt/buildtools/torch_v2_pt2.7.1
-#         (PyTorch 2.7.1 + torch_npu + fbgemm_ascend + rec_cust_ops 2.7.1 + triton-ascend)
+#     (1) 仅需 venv /opt/buildtools/torch_v2_pt2.7.1 的 base 栈
+#         (PyTorch 2.7.1 + torch_npu 2.7.1 + fbgemm_gpu);
+#         运行期算子/封装包(rec_ops / fbgemm_ascend / 每日 torch_npu / torchrec 产物)由门禁 compile 步骤从 OBS 安装
 #     (2) CANN 仅需 A2(910b) 一套 (set_cann_env.sh a2 -> 910b-ops)
 #     (3) 运行期要编译算子(build_ops.sh / ascendc run.sh), 故必须保留 gcc11.2.0 + cmake + python3.11
 #     (4) control.py 调 dos2unix, 必须保留 dos2unix
@@ -38,6 +39,11 @@
 #   - apt 工具链删除仅双机训练/覆盖率需要的 openssh-server / lcov / vim / tk-dev
 # 相对 26.2.0 官方 PT 模板的裁剪:
 #   - 4 个 venv(v1/v2 x pt2.7.1/pt2.10.0) 收敛为 1 个(torch_v2_pt2.7.1)
+#   - venv 仅保留 base 栈(torch/torch-npu/fbgemm_gpu), 不预装 rec_cust_ops / fbgemm_ascend / torch_rec_v2 / triton-ascend
+#   - 【重要】移除对 gitcode.com release 的下载(torch_rec_v2 tar.gz 与 rec_cust_ops whl):
+#       gitcode release 下载在 GitHub runner 上确定性返回 HTTP 418(wget exit 8),
+#       本地/中国出口正常; 见同仓 Dockerfile_ut_python.x86_64 / Dockerfile_tf_v1.aarch64 的同类注释。
+#       这些运行期包由门禁 compile 步骤从 OBS 安装(见 .presmoke_torchrec.yml 第82-96行), 镜像无需预装。
 #   - CANN 仍按 CORE_TYPE 单套安装(与门禁一致), 并在同层清理安装包
 #   - 补建 /usr/local/set_cann_env.sh(官方模板无, 原镜像有; run_presmoke.sh 约定 `source ... a2`)
 #   - 裁剪 python 标准库测试套件与 __pycache__
@@ -195,29 +201,24 @@ RUN mkdir -p ~/.pip && touch ~/.pip/pip.conf && \
 # 9.安装系统级 pip(固定25.0.1) 与 wheel（供 torchrec 编译使用）
 RUN pip3 install --quiet pip==25.0.1 wheel "setuptools<70.0.0"
 
-# 10.创建 presmoke 唯一所需 venv /opt/buildtools/torch_v2_pt2.7.1（下载→创建→安装→清理在同一层）
-#    对应 torchrec presmoke: PyTorch 2.7.1 + torch_npu 2.7.1 + fbgemm_ascend + rec_cust_ops 2.7.1 + triton-ascend 3.2.2
-#    (专业说明: torch_rec_v1 / pt2.10.0 等其它组合的 venv 与 presmoke 无关, 已按上文裁剪)
+# 10.创建 presmoke 所需 venv /opt/buildtools/torch_v2_pt2.7.1（创建→安装 base 栈→清理在同一层）
+#    base 栈: PyTorch 2.7.1 + torch_npu 2.7.1 + fbgemm_gpu（与门禁 run_presmoke.sh 激活的 venv 同名路径一致）
+#    【运行期包不在镜像预装】rec_ops / fbgemm_ascend / 每日 torch_npu / torchrec 产物 由门禁 compile 步骤
+#      从 OBS 下载安装（见 .presmoke_torchrec.yml 第82-96行），做法与同仓 Dockerfile_ut_torchrec.x86_64 一致。
+#    【不访问 gitcode】原模板的 torch_rec_v2(tar.gz) 与 rec_cust_ops(whl) 均在 gitcode.com release,
+#      该下载在 GitHub runner 上确定性返回 HTTP 418(wget exit 8), 本地/中国出口正常, 故移除。
+#    (说明: torch_rec_v1 / pt2.10.0 等其它组合的 venv 与 presmoke 无关, 已按上文裁剪)
 RUN ARCH=$(uname -m) && \
     if [ "$ARCH" != "aarch64" ]; then echo "Error: only aarch64 supported"; exit 1; fi && \
-    # === 1. 下载 RecSDK 26.2.0 aarch64 依赖包 ===
-    wget -q https://gitcode.com/Ascend/RecSDK/releases/download/v26.2.0/torch_rec_v2-26.2.0-linux_aarch64.tar.gz && \
-    wget -q https://mindcluster.obs.cn-north-4.myhuaweicloud.com/fbgemm-ascend/daily/version/26.2.0/20260928.2/fbgemm_ascend-1.2.0-cp311-cp311-linux_aarch64.whl && \
-    wget -q https://gitcode.com/Ascend/RecSDK/releases/download/v26.2.0/rec_cust_ops-2.7.1-cp311-cp311-linux_aarch64.whl && \
-    # === 2. 创建 venv 并安装 ===
     python3 -m venv /opt/buildtools/torch_v2_pt2.7.1 && \
     /opt/buildtools/torch_v2_pt2.7.1/bin/pip install --quiet pip==25.0.1 && \
-    /opt/buildtools/torch_v2_pt2.7.1/bin/pip install --quiet wheel "setuptools<70.0.0" "tensordict==0.12.4" && \
+    /opt/buildtools/torch_v2_pt2.7.1/bin/pip install --quiet wheel "setuptools<70.0.0" "tensordict==0.12.4" numpy==1.25.0 && \
     /opt/buildtools/torch_v2_pt2.7.1/bin/pip install --quiet torch==2.7.1+cpu --index-url https://download.pytorch.org/whl/cpu && \
     /opt/buildtools/torch_v2_pt2.7.1/bin/pip install --quiet torch-npu==2.7.1.post4 && \
     /opt/buildtools/torch_v2_pt2.7.1/bin/pip install --quiet fbgemm_gpu==1.2.0+cpu --index-url https://download.pytorch.org/whl/cpu && \
-    /opt/buildtools/torch_v2_pt2.7.1/bin/pip install --quiet --no-build-isolation /tmp/torch_rec_v2*.tar.gz && \
-    /opt/buildtools/torch_v2_pt2.7.1/bin/pip install --quiet /tmp/fbgemm_ascend-1.2.0*.whl && \
-    /opt/buildtools/torch_v2_pt2.7.1/bin/pip install --quiet /tmp/rec_cust_ops-2.7.1*.whl && \
-    # triton-ascend 3.2.2 与 torch_npu 2.7.1 配套（自动拉取依赖的 triton 本体）
-    /opt/buildtools/torch_v2_pt2.7.1/bin/pip install --quiet triton-ascend==3.2.2 --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi && \
-    # === 3. 清理pip缓存和所有下载的临时文件 ===
+    # 清理pip缓存并裁剪各包 __pycache__（构建/运行不需要）
     rm -rf /root/.cache/pip && \
+    find /opt/buildtools/torch_v2_pt2.7.1 -type d -name '__pycache__' -prune -exec rm -rf {} + && \
     rm -rf /tmp/*
 
 WORKDIR /home
