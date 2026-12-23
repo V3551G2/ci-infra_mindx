@@ -49,6 +49,10 @@ case "$tag" in
     ARCH=aarch64
     supplement=_presmoke_tf
     ;;
+  recsdk-presmoke_torchrec-aarch64)
+    ARCH=aarch64
+    supplement=_presmoke_torchrec
+    ;;
   *)
     echo "Unknown tag: ${tag}"
     exit 1
